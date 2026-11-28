@@ -3,6 +3,8 @@ package am.trade.api.service.impl;
 import am.trade.api.client.MarketDataApiClient;
 import am.trade.common.models.InstrumentInfo;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.util.SchemeMfDisplayNames;
+import am.trade.common.util.SchemeMfInstrumentClassifier;
 import am.trade.common.util.ValidationUtils;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
 import lombok.RequiredArgsConstructor;
@@ -18,6 +20,7 @@ import java.util.stream.Collectors;
 
 /**
  * Uses the same securities batch-search path as {@code enrichWithLivePrices}.
+ * Scheme MF ({@code INF*}) keeps ISIN as book key — never equity market-data tickers.
  */
 @Service
 @RequiredArgsConstructor
@@ -41,7 +44,21 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
             return;
         }
 
+        // Heal poisoned equity/bond tickers back to scheme MF ISIN before any MD resolve.
+        for (TradeDetails trade : trades) {
+            healSchemeMfBookKey(trade);
+        }
+
+        Set<TradeDetails> schemeMfTrades = new HashSet<>();
+        for (TradeDetails trade : trades) {
+            if (isSchemeMfTrade(trade)) {
+                applySchemeMfKeepIsin(trade);
+                schemeMfTrades.add(trade);
+            }
+        }
+
         List<String> isinsToResolve = trades.stream()
+                .filter(t -> !schemeMfTrades.contains(t))
                 .map(this::extractIsinKey)
                 .filter(s -> s != null && validationUtils.isValidIsin(s))
                 .distinct()
@@ -58,21 +75,93 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
             }
         }
 
-        Set<TradeDetails> isinResolved = new HashSet<>();
+        Set<TradeDetails> isinResolved = new HashSet<>(schemeMfTrades);
         for (TradeDetails trade : trades) {
+            if (schemeMfTrades.contains(trade)) {
+                continue;
+            }
             if (applyResolved(trade, resolved)) {
                 isinResolved.add(trade);
             }
         }
 
         // SYMBOL/NAME canonicalize for broker aliases (IDEA→VODAFONEIDEA) and ISIN misses only.
+        // Never NAME-search scheme MF (AMC text → RECLTD / 829REC34 poison).
         applySymbolNameFallback(trades, isinResolved);
+    }
+
+    /**
+     * If instrument ISIN is scheme MF but symbol was overwritten to an equity/bond ticker,
+     * restore identity on {@code isin} and a human Symbol/Company label (not bare INF*).
+     */
+    private void healSchemeMfBookKey(TradeDetails trade) {
+        if (trade == null) {
+            return;
+        }
+        String isin = extractIsinKey(trade);
+        String symbol = trade.getSymbol();
+        String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
+        if (!SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
+            return;
+        }
+        String isinKey = isin.trim().toUpperCase(Locale.ROOT);
+        // Always re-apply human Symbol/Company for scheme MF (fixes INF* / REC poison).
+        applySchemeMfDisplayIdentity(trade, isinKey);
+        if (symbol == null || !symbol.equals(trade.getSymbol())) {
+            log.info("Healed scheme MF display for ISIN {} (was symbol={})", isinKey, symbol);
+        }
+    }
+
+    private void applySchemeMfKeepIsin(TradeDetails trade) {
+        String isinKey = SchemeMfInstrumentClassifier.schemeMfIsinKey(
+                trade.getSymbol(),
+                trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null);
+        if (isinKey == null) {
+            isinKey = extractIsinKey(trade);
+        }
+        if (isinKey == null) {
+            return;
+        }
+        applySchemeMfDisplayIdentity(trade, isinKey);
+    }
+
+    /**
+     * Book identity = {@code instrumentInfo.isin}; UI Symbol/Company = human fund name.
+     * Never put bare INF* into Symbol when a broker/parser name exists.
+     */
+    private void applySchemeMfDisplayIdentity(TradeDetails trade, String isinKey) {
+        InstrumentInfo ii = ensureInstrumentInfo(trade);
+        ii.setIsin(isinKey);
+        String displayName = SchemeMfDisplayNames.resolveDisplayName(
+                null, ii.getDescription(), isinKey);
+        String displaySymbol = SchemeMfDisplayNames.resolveDisplaySymbol(
+                null, ii.getDescription(), isinKey);
+        if (displayName != null && !displayName.equals(ii.getDescription())) {
+            ii.setDescription(displayName);
+        }
+        if (displaySymbol != null) {
+            trade.setSymbol(displaySymbol);
+            ii.setSymbol(displaySymbol);
+        }
+    }
+
+    private boolean isSchemeMfTrade(TradeDetails trade) {
+        if (trade == null) {
+            return false;
+        }
+        String symbol = trade.getSymbol();
+        String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
+        String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
+        if (SchemeMfInstrumentClassifier.mustKeepIsinBookKey(symbol, isin, name)) {
+            return true;
+        }
+        return SchemeMfInstrumentClassifier.isSchemeMfIsin(extractIsinKey(trade));
     }
 
     private void applySymbolNameFallback(List<TradeDetails> trades, Set<TradeDetails> skipTrades) {
         List<String> queries = new java.util.ArrayList<>();
         for (TradeDetails trade : trades) {
-            if (skipTrades.contains(trade)) {
+            if (skipTrades.contains(trade) || isSchemeMfTrade(trade)) {
                 continue;
             }
             String sym = trade.getSymbol();
@@ -98,7 +187,7 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
                 return;
             }
             for (TradeDetails trade : trades) {
-                if (skipTrades.contains(trade)) {
+                if (skipTrades.contains(trade) || isSchemeMfTrade(trade)) {
                     continue;
                 }
                 String sym = trade.getSymbol();
@@ -120,14 +209,21 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
                     continue;
                 }
                 String ticker = hit.get("symbol");
+                String description = hit.get("description");
                 if (ticker != null && !ticker.isBlank() && !validationUtils.isValidIsin(ticker)) {
                     String cleanTicker = ticker.trim().toUpperCase(Locale.ROOT);
+                    if (SchemeMfInstrumentClassifier.isUnsafeNameToTickerMap(description, cleanTicker)
+                            || SchemeMfInstrumentClassifier.isUnsafeNameToTickerMap(
+                                    trade.getInstrumentInfo() != null
+                                            ? trade.getInstrumentInfo().getDescription() : null,
+                                    cleanTicker)) {
+                        continue;
+                    }
                     if (originalSym == null || !cleanTicker.equals(originalSym)) {
                         trade.setSymbol(cleanTicker);
                         ensureInstrumentInfo(trade).setSymbol(cleanTicker);
                     }
                 }
-                String description = hit.get("description");
                 if (description != null && !description.isBlank()) {
                     ensureInstrumentInfo(trade).setDescription(description.trim());
                 }
@@ -173,6 +269,12 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
         boolean symbolIsIsin = currentSymbol != null && validationUtils.isValidIsin(currentSymbol.trim());
 
         if (isinKey != null && resolved.containsKey(isinKey)) {
+            // Never apply equity ticker to scheme MF ISINs (defense in depth).
+            if (SchemeMfInstrumentClassifier.isSchemeMfIsin(isinKey)) {
+                applySchemeMfKeepIsin(trade);
+                return true;
+            }
+
             Map<String, String> info = resolved.get(isinKey);
             String ticker = info.get("symbol");
             String description = info.get("description");
@@ -180,9 +282,14 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
 
             if (ticker != null && !ticker.isBlank() && !validationUtils.isValidIsin(ticker.trim())) {
                 String cleanTicker = ticker.trim().toUpperCase(Locale.ROOT);
-                trade.setSymbol(cleanTicker);
-                ensureInstrumentInfo(trade).setSymbol(cleanTicker);
-                tickerResolved = true;
+                if (SchemeMfInstrumentClassifier.isUnsafeNameToTickerMap(description, cleanTicker)) {
+                    log.warn("Skipping unsafe ISIN→ticker map {} → {} (tradeId={})",
+                            isinKey, cleanTicker, trade.getTradeId());
+                } else {
+                    trade.setSymbol(cleanTicker);
+                    ensureInstrumentInfo(trade).setSymbol(cleanTicker);
+                    tickerResolved = true;
+                }
             } else if (symbolIsIsin) {
                 log.warn("Portfolio sync: could not resolve ticker for ISIN {} (tradeId={})",
                         isinKey, trade.getTradeId());

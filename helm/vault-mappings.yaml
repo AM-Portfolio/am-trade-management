@@ -41,3 +41,7 @@ vault:
     otel:
       mappings:
         TRACING_SAMPLING_PROBABILITY: "TRACING_SAMPLING_PROBABILITY"
+
+    parser:
+      mappings:
+        MF_CATALOG_API_URL: "URL"

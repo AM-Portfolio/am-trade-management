@@ -44,6 +44,12 @@ market-data:
     ohlcEndpoint: /v1/market-data/ohlc
     historical-data-path: ${MARKET_DATA_HISTORICAL_PATH:/v1/market-data/historical-data}
 
+# am-parser MF catalog (EOD NAV + schemeName). Dig: http://am-parser-dev:8080
+mf:
+  catalog:
+    api:
+      url: ${MF_CATALOG_API_URL:}
+
 # am-portfolio service integration
 am:
   portfolio:

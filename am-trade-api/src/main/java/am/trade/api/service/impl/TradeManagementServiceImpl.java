@@ -10,6 +10,11 @@ import am.trade.services.service.TradeDetailsService;
 import am.trade.services.service.impl.TradeProcessingServiceImpl;
 import am.trade.api.service.TradeManagementService;
 import am.trade.api.client.MarketDataApiClient;
+import am.trade.api.client.MutualFundNavClient;
+import am.trade.api.client.MutualFundNavMark;
+import am.trade.common.models.InstrumentInfo;
+import am.trade.common.util.SchemeMfDisplayNames;
+import am.trade.common.util.SchemeMfInstrumentClassifier;
 import am.trade.common.util.ValidationUtils;
 
 import lombok.RequiredArgsConstructor;
@@ -65,6 +70,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     private final MarketDataApiClient marketDataApiClient;
     private final ValidationUtils validationUtils;
     private final am.trade.services.service.PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
+    private final MutualFundNavClient mutualFundNavClient;
     private final CacheManager cacheManager;
 
     @Override
@@ -340,14 +346,22 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             return;
         }
 
+        // Scheme MF: EOD NAV + schemeName from am-parser (not equity LTP).
+        List<TradeDetails> mfEnriched = enrichSchemeMfFromCatalog(openTrades);
+
         List<String> symbols = openTrades.stream()
+                .filter(t -> !mfEnriched.contains(t))
                 .map(trade -> trade.getSymbol() != null ? trade.getSymbol().trim() : null)
                 .filter(s -> s != null && !s.isEmpty())
                 .filter(s -> !validationUtils.isValidIsin(s))
+                .filter(s -> !SchemeMfInstrumentClassifier.isSchemeMfIsin(s))
                 .distinct()
                 .collect(Collectors.toList());
 
         if (symbols.isEmpty()) {
+            if (!mfEnriched.isEmpty()) {
+                refreshPortfolioTotalValues(openTrades);
+            }
             return;
         }
 
@@ -358,12 +372,18 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     quotes != null ? quotes.size() : 0);
 
             if (quotes == null || quotes.isEmpty()) {
+                if (!mfEnriched.isEmpty()) {
+                    refreshPortfolioTotalValues(openTrades);
+                }
                 return;
             }
 
             List<TradeDetails> healZeroCost = new ArrayList<>();
             Map<String, Double> previousCloseCache = new HashMap<>();
             openTrades.forEach(trade -> {
+                if (mfEnriched.contains(trade)) {
+                    return;
+                }
                 String cleanSymbol = trade.getSymbol() != null ? trade.getSymbol().trim() : null;
                 if (cleanSymbol != null && cleanSymbol.contains(":")) {
                     cleanSymbol = cleanSymbol.substring(cleanSymbol.lastIndexOf(":") + 1);
@@ -530,6 +550,167 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         } catch (Exception e) {
             log.error("Error enriching trades with live prices", e);
         }
+    }
+
+    /**
+     * Apply am-parser EOD NAV + schemeName to scheme MF open trades.
+     *
+     * @return trades that received a catalog mark (skip equity quotes for these)
+     */
+    private List<TradeDetails> enrichSchemeMfFromCatalog(List<TradeDetails> openTrades) {
+        List<TradeDetails> mfTrades = new ArrayList<>();
+        List<String> mfIsins = new ArrayList<>();
+        for (TradeDetails trade : openTrades) {
+            if (trade == null) {
+                continue;
+            }
+            String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
+            String symbol = trade.getSymbol();
+            String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
+            if (!SchemeMfInstrumentClassifier.quarantineEquityLtp(symbol, isin, name)
+                    && !SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)
+                    && !SchemeMfInstrumentClassifier.isSchemeMfIsin(symbol)) {
+                continue;
+            }
+            String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(symbol, isin);
+            if (key == null) {
+                continue;
+            }
+            mfTrades.add(trade);
+            mfIsins.add(key);
+        }
+        if (mfTrades.isEmpty()) {
+            return List.of();
+        }
+
+        List<TradeDetails> enriched = new ArrayList<>();
+        List<TradeDetails> toPersist = new ArrayList<>();
+        for (TradeDetails trade : mfTrades) {
+            String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
+            String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(trade.getSymbol(), isin);
+            if (key == null && SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
+                key = isin.trim().toUpperCase();
+            }
+            if (key == null) {
+                continue;
+            }
+            String brokerDesc = trade.getInstrumentInfo() != null
+                    ? trade.getInstrumentInfo().getDescription() : null;
+            MutualFundNavMark mark;
+            try {
+                mark = mutualFundNavClient.resolveMark(key, brokerDesc);
+            } catch (Exception e) {
+                log.warn("MF catalog resolve failed isin={}: {}", key, e.getMessage());
+                mark = null;
+            }
+
+            boolean changed = false;
+            InstrumentInfo info = trade.getInstrumentInfo();
+            if (info == null) {
+                info = new InstrumentInfo();
+                trade.setInstrumentInfo(info);
+                changed = true;
+            }
+            if (info.getIsin() == null || info.getIsin().isBlank()
+                    || !key.equalsIgnoreCase(info.getIsin().trim())) {
+                info.setIsin(key);
+                changed = true;
+            }
+
+            String schemeName = mark != null ? mark.schemeName() : null;
+            String displayName = SchemeMfDisplayNames.resolveDisplayName(schemeName, brokerDesc, key);
+            String displaySymbol = SchemeMfDisplayNames.resolveDisplaySymbol(schemeName, brokerDesc, key);
+            if (displayName != null && !displayName.equals(info.getDescription())) {
+                info.setDescription(displayName);
+                changed = true;
+            }
+            if (displaySymbol != null
+                    && (trade.getSymbol() == null || !displaySymbol.equals(trade.getSymbol()))) {
+                trade.setSymbol(displaySymbol);
+                info.setSymbol(displaySymbol);
+                changed = true;
+            }
+
+            // Name heal without NAV still helps UI; only price when catalog/search returned NAV.
+            if (mark == null || mark.nav() <= 0) {
+                if (changed && trade.getTradeId() != null) {
+                    toPersist.add(trade);
+                }
+                continue;
+            }
+
+            trade.setCurrentPrice(BigDecimal.valueOf(mark.nav()));
+            if (trade.getTradePositionType() == null) {
+                trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
+            }
+            if (trade.getMetrics() == null) {
+                trade.setMetrics(new am.trade.common.models.TradeMetrics());
+            }
+            trade.getMetrics().setProfitLoss(null);
+            trade.getMetrics().setProfitLossPercentage(null);
+            trade.getMetrics().setTodayProfitLoss(null);
+            trade.getMetrics().setTodayProfitLossPercentage(null);
+            trade.getMetrics().setUnrealizedBasis(null);
+
+            Integer qty = trade.getEntryInfo() != null ? trade.getEntryInfo().getQuantity() : null;
+            if (qty != null && qty > 0) {
+                BigDecimal quantity = BigDecimal.valueOf(qty);
+                BigDecimal currentPrc = trade.getCurrentPrice();
+                if (mark.previousNav() != null && mark.previousNav() > 0) {
+                    BigDecimal prev = BigDecimal.valueOf(mark.previousNav());
+                    BigDecimal dayPerUnit = currentPrc.subtract(prev);
+                    if (am.trade.models.enums.TradePositionType.SHORT.equals(trade.getTradePositionType())) {
+                        dayPerUnit = prev.subtract(currentPrc);
+                    }
+                    trade.getMetrics().setTodayProfitLoss(dayPerUnit.multiply(quantity));
+                    trade.getMetrics().setTodayProfitLossPercentage(
+                            dayPerUnit.divide(prev, DECIMAL_SCALE, ROUNDING_MODE)
+                                    .multiply(BigDecimal.valueOf(100)));
+                }
+
+                BigDecimal entryPrice = trade.getEntryInfo() != null ? trade.getEntryInfo().getPrice() : null;
+                boolean hasCost = entryPrice != null && entryPrice.compareTo(BigDecimal.ZERO) > 0;
+                BigDecimal importMark = trade.getImportMarkPrice();
+                boolean hasImportMark = importMark != null && importMark.compareTo(BigDecimal.ZERO) > 0;
+                BigDecimal baseline = null;
+                String basis = null;
+                if (hasCost) {
+                    baseline = entryPrice;
+                    basis = "COST";
+                } else if (hasImportMark) {
+                    baseline = importMark;
+                    basis = "IMPORT_MARK";
+                }
+                if (baseline != null) {
+                    BigDecimal pnlPerUnit = am.trade.models.enums.TradePositionType.SHORT.equals(
+                            trade.getTradePositionType())
+                            ? baseline.subtract(currentPrc)
+                            : currentPrc.subtract(baseline);
+                    trade.getMetrics().setProfitLoss(pnlPerUnit.multiply(quantity));
+                    trade.getMetrics().setProfitLossPercentage(
+                            pnlPerUnit.divide(baseline, DECIMAL_SCALE, ROUNDING_MODE)
+                                    .multiply(BigDecimal.valueOf(100)));
+                    trade.getMetrics().setUnrealizedBasis(basis);
+                }
+            }
+
+            enriched.add(trade);
+            if (changed && trade.getTradeId() != null) {
+                toPersist.add(trade);
+            }
+        }
+
+        if (!toPersist.isEmpty()) {
+            try {
+                tradeDetailsService.saveAllTradeDetails(toPersist);
+                log.info("Persisted {} scheme MF ISIN/name heals after catalog enrich", toPersist.size());
+            } catch (Exception e) {
+                log.warn("Failed to persist MF catalog heals: {}", e.getMessage());
+            }
+        }
+        log.info("[enrichWithLivePrices] MF catalog priced {} / {} scheme trades",
+                enriched.size(), mfTrades.size());
+        return enriched;
     }
 
     /**
