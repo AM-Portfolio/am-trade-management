@@ -1,5 +1,6 @@
 package am.trade.api.service.impl;
 
+import am.trade.api.client.AmPortfolioDemoClient;
 import am.trade.api.service.PortfolioSummaryService;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
@@ -39,6 +40,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
 
     private final PortfolioService portfolioService;
     private final TradeDetailsService tradeDetailsService;
+    private final AmPortfolioDemoClient amPortfolioDemoClient;
 
     @Value("${app.demo.portfolio-id:}")
     private String demoPortfolioId;
@@ -55,8 +57,16 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         Optional<PortfolioModel> portfolio = portfolioService.findByPortfolioId(portfolioId);
         
         if (portfolio.isEmpty()) {
+            PortfolioModel remapped = tryRemapPersonalDemoContent(portfolioId);
+            if (remapped != null) {
+                return remapped;
+            }
             log.warn("Portfolio not found with ID: {}", portfolioId);
             throw new IllegalArgumentException("Portfolio not found with ID: " + portfolioId);
+        }
+
+        if (isDemoPortfolioId(portfolio.get().getPortfolioId())) {
+            return cloneDemoPortfolio(portfolio.get(), portfolio.get().getOwnerId(), portfolioId);
         }
         
         return portfolio.get();
@@ -174,7 +184,10 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
     
     public boolean containsDemoPortfolio(List<PortfolioModel> result) {
         if (result == null || result.isEmpty()) return false;
-        return result.stream().anyMatch(p -> isDemoPortfolioId(p.getPortfolioId()));
+        return result.stream().anyMatch(p ->
+                p != null && (isDemoPortfolioId(p.getPortfolioId())
+                        || DEMO_DISPLAY_NAME.equalsIgnoreCase(
+                                p.getName() != null ? p.getName().trim() : "")));
     }
 
     @Override
@@ -197,11 +210,21 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
 
         portfolios = normalizeOwnerPortfolios(portfolios, ownerId);
 
+        // Personal DEMO stubs persisted on inject must not survive once am-portfolio
+        // soft-hides Demo (real broker present → ensure returns null).
+        String ensuredPersonalDemoId = amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
+        if (ensuredPersonalDemoId == null || ensuredPersonalDemoId.isBlank()) {
+            portfolios = dropDemoNamedRows(portfolios, ownerId);
+        } else {
+            portfolios = keepOnlyMatchingDemoId(portfolios, ensuredPersonalDemoId);
+        }
+
         if (portfolios.isEmpty()) {
-            PortfolioModel injected = tryInjectDemo(ownerId);
+            PortfolioModel injected = tryInjectDemo(ownerId, ensuredPersonalDemoId);
             if (injected != null) {
                 portfolios = List.of(injected);
-                log.info("Injected demo portfolio {} for ownerId {}", demoPortfolioId, ownerId);
+                log.info("Injected demo portfolio {} for ownerId {} (template={})",
+                        injected.getPortfolioId(), ownerId, demoPortfolioId);
             }
         }
 
@@ -271,24 +294,122 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         // "Upstox" + demo-id-"Upstox" become "Upstox" + "Demo Portfolio" and both stay.
         List<PortfolioModel> byId = dedupeByPortfolioId(raw);
         List<PortfolioModel> collapsed = collapseSameNameDuplicates(byId);
-        return collapsed.stream()
-                .map(p -> isDemoPortfolioId(p.getPortfolioId()) ? cloneDemoPortfolio(p, ownerId) : p)
-                .collect(Collectors.toCollection(ArrayList::new));
+        String personalDemoId = null;
+        boolean needsPersonalId = collapsed.stream()
+                .anyMatch(p -> p != null && isDemoPortfolioId(p.getPortfolioId()));
+        if (needsPersonalId) {
+            personalDemoId = amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
+        }
+        final String resolvedPersonalId = personalDemoId;
+        List<PortfolioModel> out = new ArrayList<>();
+        for (PortfolioModel p : collapsed) {
+            if (p == null) {
+                continue;
+            }
+            if (isDemoPortfolioId(p.getPortfolioId())) {
+                if (resolvedPersonalId == null || resolvedPersonalId.isBlank()) {
+                    // Do not emit the shared template UUID as a user-visible book.
+                    log.info("Dropping shared demo template id from owner list ownerId={}", ownerId);
+                    continue;
+                }
+                out.add(cloneDemoPortfolio(p, ownerId, resolvedPersonalId));
+            } else {
+                out.add(p);
+            }
+        }
+        return out;
     }
 
-    private PortfolioModel tryInjectDemo(String ownerId) {
+    private PortfolioModel tryInjectDemo(String ownerId, String personalId) {
         if (!isDemoConfigured()) {
+            return null;
+        }
+        if (personalId == null || personalId.isBlank()) {
+            log.info("No personal DEMO from am-portfolio for ownerId={} — skip inject", ownerId);
             return null;
         }
         try {
             Optional<PortfolioModel> demoPortfolio = portfolioService.findByPortfolioId(demoPortfolioId.trim());
             if (demoPortfolio.isPresent()) {
-                return cloneDemoPortfolio(demoPortfolio.get(), ownerId);
+                PortfolioModel injected = cloneDemoPortfolio(demoPortfolio.get(), ownerId, personalId);
+                try {
+                    // Persist stub so later getPortfolioSummary(personalId) finds trade content.
+                    // Dropped from owner list again when ensurePersonalDemoId returns null.
+                    portfolioService.savePortfolio(injected);
+                } catch (Exception persistEx) {
+                    log.warn("Could not persist personal DEMO stub {}: {}",
+                            personalId, persistEx.getMessage());
+                }
+                return injected;
             }
         } catch (Exception e) {
             log.warn("Failed to load demo portfolio {}: {}", demoPortfolioId, e.getMessage());
         }
         return null;
+    }
+
+    private List<PortfolioModel> dropDemoNamedRows(List<PortfolioModel> portfolios, String ownerId) {
+        if (portfolios == null || portfolios.isEmpty()) {
+            return portfolios == null ? List.of() : portfolios;
+        }
+        List<PortfolioModel> out = new ArrayList<>();
+        for (PortfolioModel p : portfolios) {
+            if (p == null) {
+                continue;
+            }
+            if (isDemoNamed(p)) {
+                log.info("Dropping Demo Portfolio stub {} for ownerId={} (real broker / ineligible)",
+                        p.getPortfolioId(), ownerId);
+                continue;
+            }
+            out.add(p);
+        }
+        return out;
+    }
+
+    private List<PortfolioModel> keepOnlyMatchingDemoId(List<PortfolioModel> portfolios, String personalDemoId) {
+        if (portfolios == null || portfolios.isEmpty()) {
+            return portfolios == null ? List.of() : portfolios;
+        }
+        List<PortfolioModel> out = new ArrayList<>();
+        for (PortfolioModel p : portfolios) {
+            if (p == null) {
+                continue;
+            }
+            if (isDemoNamed(p)
+                    && p.getPortfolioId() != null
+                    && !personalDemoId.equalsIgnoreCase(p.getPortfolioId().trim())) {
+                log.info("Dropping extra Demo Portfolio stub {} (keeping personal {})",
+                        p.getPortfolioId(), personalDemoId);
+                continue;
+            }
+            out.add(p);
+        }
+        return out;
+    }
+
+    private static boolean isDemoNamed(PortfolioModel p) {
+        return p.getName() != null
+                && DEMO_DISPLAY_NAME.equalsIgnoreCase(p.getName().trim());
+    }
+
+    /**
+     * Shared template id lookups still return Demo-named content. Personal DEMO stubs are
+     * persisted on inject so {@code findByPortfolioId(personalId)} succeeds afterward.
+     */
+    private PortfolioModel tryRemapPersonalDemoContent(String portfolioId) {
+        if (!isDemoPortfolioId(portfolioId)) {
+            return null;
+        }
+        try {
+            Optional<PortfolioModel> shared = portfolioService.findByPortfolioId(demoPortfolioId.trim());
+            return shared
+                    .map(s -> cloneDemoPortfolio(s, s.getOwnerId(), portfolioId))
+                    .orElse(null);
+        } catch (Exception e) {
+            log.warn("Failed to remap shared demo content for {}: {}", portfolioId, e.getMessage());
+            return null;
+        }
     }
 
     private List<PortfolioModel> dedupeByPortfolioId(List<PortfolioModel> raw) {
@@ -377,8 +498,12 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
     }
 
     private PortfolioModel cloneDemoPortfolio(PortfolioModel source, String newOwnerId) {
+        return cloneDemoPortfolio(source, newOwnerId, source.getPortfolioId());
+    }
+
+    private PortfolioModel cloneDemoPortfolio(PortfolioModel source, String newOwnerId, String portfolioId) {
         return PortfolioModel.builder()
-            .portfolioId(source.getPortfolioId())
+            .portfolioId(portfolioId)
             .name(DEMO_DISPLAY_NAME)
             .description(source.getDescription())
             .ownerId(newOwnerId)

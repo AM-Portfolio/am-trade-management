@@ -1,5 +1,6 @@
 package am.trade.api.service.impl;
 
+import am.trade.api.client.AmPortfolioDemoClient;
 import am.trade.common.models.AssetAllocation;
 import am.trade.common.models.PortfolioModel;
 import am.trade.models.enums.AssetClass;
@@ -19,7 +20,10 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -31,15 +35,23 @@ class PortfolioSummaryServiceImplNormalizeTest {
     private PortfolioService portfolioService;
     @Mock
     private TradeDetailsService tradeDetailsService;
+    @Mock
+    private AmPortfolioDemoClient amPortfolioDemoClient;
 
     private PortfolioSummaryServiceImpl service;
 
     private final String demoId = UUID.randomUUID().toString();
+    private final String personalDemoId = UUID.randomUUID().toString();
 
     @BeforeEach
     void setUp() {
-        service = new PortfolioSummaryServiceImpl(portfolioService, tradeDetailsService);
+        service = new PortfolioSummaryServiceImpl(
+                portfolioService, tradeDetailsService, amPortfolioDemoClient);
         ReflectionTestUtils.setField(service, "demoPortfolioId", demoId);
+        lenient().when(amPortfolioDemoClient.ensurePersonalDemoId(any()))
+                .thenReturn(personalDemoId);
+        lenient().when(portfolioService.savePortfolio(any()))
+                .thenAnswer(inv -> inv.getArgument(0));
     }
 
     @Test
@@ -62,7 +74,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
-        assertEquals(demoId, out.get(0).getPortfolioId());
+        assertEquals(personalDemoId, out.get(0).getPortfolioId());
         assertEquals(3, out.get(0).getTradeIds().size());
     }
 
@@ -116,7 +128,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
     }
 
     @Test
-    void getPortfolioSummaries_emptyOwner_injectsDemo() {
+    void getPortfolioSummaries_emptyOwner_injectsPersonalDemoId() {
         String owner = "owner-" + UUID.randomUUID();
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of());
         when(portfolioService.findByPortfolioId(demoId)).thenReturn(Optional.of(
@@ -131,12 +143,48 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
-        assertEquals(demoId, out.get(0).getPortfolioId());
+        assertEquals(personalDemoId, out.get(0).getPortfolioId());
+        assertNotEquals(demoId, out.get(0).getPortfolioId());
         assertEquals(owner, out.get(0).getOwnerId());
     }
 
     @Test
-    void normalize_renamesDemoIdToDemoPortfolio() {
+    void getPortfolioSummaries_emptyOwner_noPersonalDemo_skipsInject() {
+        String owner = "owner-" + UUID.randomUUID();
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of());
+        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
+
+        List<PortfolioModel> out = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertTrue(out.isEmpty());
+    }
+
+    @Test
+    void getPortfolioSummaries_realBroker_dropsPersistedDemoStub() {
+        String owner = "owner-" + UUID.randomUUID();
+        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(
+                PortfolioModel.builder()
+                        .portfolioId(personalDemoId)
+                        .name(DEMO_DISPLAY_NAME)
+                        .ownerId(owner)
+                        .tradeIds(List.of("d1"))
+                        .build(),
+                PortfolioModel.builder()
+                        .portfolioId(UUID.randomUUID().toString())
+                        .name("Zerodha")
+                        .ownerId(owner)
+                        .tradeIds(List.of("z1"))
+                        .build()));
+
+        List<PortfolioModel> out = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(1, out.size());
+        assertEquals("Zerodha", out.get(0).getName());
+    }
+
+    @Test
+    void normalize_renamesDemoIdToDemoPortfolio_withPersonalId() {
         String owner = "owner-" + UUID.randomUUID();
         PortfolioModel row = PortfolioModel.builder()
                 .portfolioId(demoId)
@@ -148,7 +196,23 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
+        assertEquals(personalDemoId, out.get(0).getPortfolioId());
         assertTrue(out.get(0).getOwnerId().equals(owner));
+    }
+
+    @Test
+    void normalize_dropsSharedDemoWhenEnsureReturnsNull() {
+        String owner = "owner-" + UUID.randomUUID();
+        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
+        PortfolioModel row = PortfolioModel.builder()
+                .portfolioId(demoId)
+                .name("Zerodha")
+                .ownerId(owner)
+                .build();
+
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner);
+
+        assertTrue(out.isEmpty());
     }
 
     @Test
