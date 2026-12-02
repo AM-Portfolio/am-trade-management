@@ -26,11 +26,14 @@ global:
         path: "apps/data/preprod/services/am-identity"
       service-oauth:
         path: "apps/data/preprod/services/am-trade-management"
+      parser:
+        path: "apps/data/preprod/services/am-parser"
 env:
   SPRING_PROFILES_ACTIVE: "preprod"
   # Preprod release names are *-preprod (see am-gitops/preprod/apps).
   AM_MARKET_DATA_API_URL: "http://am-market-data-preprod:8080"
   AM_PORTFOLIO_SERVICE_URL: "http://am-portfolio-preprod:8080"
+  MF_CATALOG_API_URL: "http://am-parser-preprod:8080"
   # Enable Kafka so portfolio/trade sync events are published
   AM_TRADE_KAFKA_ENABLED: "true"
   KAFKA_BOOTSTRAP_SERVERS: "kafka.infra-dev.svc.cluster.local:9092"

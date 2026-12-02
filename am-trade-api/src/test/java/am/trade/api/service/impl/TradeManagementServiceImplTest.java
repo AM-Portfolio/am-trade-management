@@ -40,6 +40,8 @@ class TradeManagementServiceImplTest {
     @Mock
     private am.trade.services.service.PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
     @Mock
+    private am.trade.api.client.MutualFundNavClient mutualFundNavClient;
+    @Mock
     private org.springframework.cache.CacheManager cacheManager;
 
     private TradeManagementServiceImpl tradeManagementService;
@@ -49,7 +51,8 @@ class TradeManagementServiceImplTest {
         com.am.security.context.UserContext.setUserId("test-user");
         tradeManagementService = new TradeManagementServiceImpl(tradeDetailsService, portfolioRepository,
                 portfolioService, tradeDetailsMapper, appLogger, marketDataApiClient,
-                new am.trade.common.util.ValidationUtils(), portfolioSyncInstrumentResolver, cacheManager);
+                new am.trade.common.util.ValidationUtils(), portfolioSyncInstrumentResolver,
+                mutualFundNavClient, cacheManager);
     }
 
     @org.junit.jupiter.api.AfterEach

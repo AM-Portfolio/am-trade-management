@@ -33,6 +33,8 @@ global:
         path: "apps/data/dev/services/am-identity"
       service-oauth:
         path: "apps/data/dev/services/am-trade-management"
+      parser:
+        path: "apps/data/dev/services/am-parser"
 
 hostAliases:
   - ip: "203.174.22.129"
@@ -74,6 +76,8 @@ env:
   # Dig K8s release names are *-dev (see am-gitops/dev/apps).
   AM_MARKET_DATA_API_URL: "http://am-market-data-dev:8080"
   AM_PORTFOLIO_SERVICE_URL: "http://am-portfolio-dev:8080"
+  # am-parser MF catalog (schemeName + EOD NAV). Vault URL overrides when present.
+  MF_CATALOG_API_URL: "http://am-parser-dev:8080"
   # Enable Kafka so portfolio/trade sync events are published
   AM_TRADE_KAFKA_ENABLED: "true"
   KAFKA_BOOTSTRAP_SERVERS: "kafka.infra-dev.svc.cluster.local:9092"
