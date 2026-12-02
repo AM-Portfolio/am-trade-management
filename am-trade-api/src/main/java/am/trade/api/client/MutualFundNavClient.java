@@ -1,6 +1,7 @@
 package am.trade.api.client;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Scheme EOD NAV from am-parser {@code POST /v1/mutual-fund/nav/batch}.
  * Fail-open: empty map when URL unset or catalog unavailable.
+ * Batch size / cache TTL / timeouts come from {@code mf.catalog.*} config (env/Vault).
  */
 @Component
 @Slf4j
@@ -40,28 +42,48 @@ public class MutualFundNavClient {
 
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
-    private static final int MAX_BATCH = 200;
-    private static final long CACHE_TTL_MS = TimeUnit.MINUTES.toMillis(10);
 
     private final RestTemplate restTemplate;
+    private final String catalogBaseUrl;
+    private final int maxBatch;
+    private final long cacheTtlMs;
     private final Map<String, MutualFundNavMark> markByIsin = new ConcurrentHashMap<>();
     private volatile long batchLoadedAt;
 
-    @Value("${mf.catalog.api.url:}")
-    private String catalogBaseUrl;
-
-    public MutualFundNavClient() {
-        this(createRestTemplate(800, 2500));
+    @Autowired
+    public MutualFundNavClient(
+            @Value("${mf.catalog.api.url:}") String catalogBaseUrl,
+            @Value("${mf.catalog.batch-size:200}") int maxBatch,
+            @Value("${mf.catalog.cache-ttl-minutes:10}") int cacheTtlMinutes,
+            @Value("${mf.catalog.connect-timeout-ms:800}") int connectTimeoutMs,
+            @Value("${mf.catalog.read-timeout-ms:2500}") int readTimeoutMs) {
+        this(createRestTemplate(connectTimeoutMs, readTimeoutMs),
+                catalogBaseUrl,
+                maxBatch,
+                cacheTtlMinutes);
     }
 
+    /** Test entry point (defaults match application-common.yml). */
     MutualFundNavClient(RestTemplate restTemplate) {
+        this(restTemplate, "", 200, 10);
+    }
+
+    MutualFundNavClient(
+            RestTemplate restTemplate,
+            String catalogBaseUrl,
+            int maxBatch,
+            int cacheTtlMinutes) {
         this.restTemplate = restTemplate;
+        this.catalogBaseUrl = catalogBaseUrl != null ? catalogBaseUrl : "";
+        this.maxBatch = maxBatch > 0 ? maxBatch : 200;
+        int ttlMinutes = cacheTtlMinutes > 0 ? cacheTtlMinutes : 10;
+        this.cacheTtlMs = TimeUnit.MINUTES.toMillis(ttlMinutes);
     }
 
     private static RestTemplate createRestTemplate(int connectMs, int readMs) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(connectMs);
-        factory.setReadTimeout(readMs);
+        factory.setConnectTimeout(Math.max(connectMs, 1));
+        factory.setReadTimeout(Math.max(readMs, 1));
         return new RestTemplate(factory);
     }
 
@@ -83,7 +105,7 @@ public class MutualFundNavClient {
         Map<String, MutualFundNavMark> result = new HashMap<>();
         List<String> needFetch = new ArrayList<>();
         long now = System.currentTimeMillis();
-        boolean cacheFresh = batchLoadedAt > 0 && (now - batchLoadedAt) < CACHE_TTL_MS;
+        boolean cacheFresh = batchLoadedAt > 0 && (now - batchLoadedAt) < cacheTtlMs;
         for (String key : keys) {
             MutualFundNavMark cached = markByIsin.get(key);
             if (cacheFresh && cached != null && cached.nav() > 0) {
@@ -118,16 +140,15 @@ public class MutualFundNavClient {
         }
         String query = SchemeMfDisplayNames.searchQueryFromBrokerDescription(brokerDescription);
         if (query == null || query.isBlank()) {
-            return batch;
+            return null;
         }
         MutualFundNavMark searched = searchFirst(query);
-        if (searched == null) {
-            return batch;
+        if (searched == null || searched.nav() <= 0) {
+            return null;
         }
-        // Keep caller's ISIN as map key / identity; adopt catalog name + NAV.
         MutualFundNavMark bridged = new MutualFundNavMark(
                 key,
-                searched.schemeName() != null ? searched.schemeName() : batch != null ? batch.schemeName() : null,
+                searched.schemeName(),
                 searched.nav(),
                 searched.previousNav(),
                 searched.navDate());
@@ -144,7 +165,7 @@ public class MutualFundNavClient {
             String encoded = URLEncoder.encode(query, StandardCharsets.UTF_8);
             URI uri = URI.create(base + "/v1/mutual-fund/search?q=" + encoded + "&limit=5");
             ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
-                    uri, HttpMethod.GET, new HttpEntity<>(acceptJson()), MAP_TYPE);
+                    uri, HttpMethod.GET, new HttpEntity<>(jsonAcceptHeaders()), MAP_TYPE);
             return parseSearchFirst(response.getBody());
         } catch (Exception e) {
             log.warn("MF catalog search failed q={} err={}", query, e.getMessage());
@@ -160,32 +181,26 @@ public class MutualFundNavClient {
         if (!(rawItems instanceof List<?> items) || items.isEmpty()) {
             return null;
         }
-        for (Object raw : items) {
-            if (!(raw instanceof Map<?, ?> row)) {
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> rawMap)) {
                 continue;
             }
             @SuppressWarnings("unchecked")
-            Map<String, Object> item = (Map<String, Object>) row;
-            Double nav = asDouble(item.get("nav"));
+            Map<String, Object> markMap = (Map<String, Object>) rawMap;
+            String isin = stringVal(markMap.get("isin"));
+            String schemeName = stringVal(markMap.get("schemeName"));
+            Double nav = doubleVal(markMap.get("nav"));
             if (nav == null || nav <= 0) {
                 continue;
             }
-            String isin = normalize(asString(item.get("isin")));
-            String schemeName = asString(item.get("schemeName"));
-            LocalDate navDate = parseIsoDate(asString(item.get("navDate")));
-            Double previous = asDouble(item.get("previousNav"));
-            if (previous == null) {
-                previous = asDouble(item.get("prevNav"));
-            }
-            if (isin == null) {
-                isin = "INF000000000";
-            }
+            Double previous = doubleVal(markMap.get("previousNav"));
+            LocalDate navDate = parseDate(stringVal(markMap.get("navDate")));
             return new MutualFundNavMark(isin, schemeName, nav, previous, navDate);
         }
         return null;
     }
 
-    private static HttpHeaders acceptJson() {
+    private static HttpHeaders jsonAcceptHeaders() {
         HttpHeaders headers = new HttpHeaders();
         headers.setAccept(List.of(MediaType.APPLICATION_JSON));
         return headers;
@@ -193,8 +208,8 @@ public class MutualFundNavClient {
 
     private Map<String, MutualFundNavMark> fetchAllChunks(List<String> isins) {
         Map<String, MutualFundNavMark> out = new HashMap<>();
-        for (int i = 0; i < isins.size(); i += MAX_BATCH) {
-            List<String> chunk = isins.subList(i, Math.min(i + MAX_BATCH, isins.size()));
+        for (int i = 0; i < isins.size(); i += maxBatch) {
+            List<String> chunk = isins.subList(i, Math.min(i + maxBatch, isins.size()));
             out.putAll(fetchBatch(chunk));
         }
         return out;
@@ -230,14 +245,14 @@ public class MutualFundNavClient {
             return result;
         }
         for (Object raw : marks) {
-            if (!(raw instanceof Map<?, ?> row)) {
+            if (!(raw instanceof Map<?, ?> rawMap)) {
                 continue;
             }
             @SuppressWarnings("unchecked")
-            Map<String, Object> markMap = (Map<String, Object>) row;
+            Map<String, Object> markMap = (Map<String, Object>) rawMap;
             MutualFundNavMark mark = parseBatchMark(markMap);
-            if (mark != null) {
-                result.put(mark.isin(), mark);
+            if (mark != null && mark.isin() != null) {
+                result.put(mark.isin().toUpperCase(Locale.ROOT), mark);
             }
         }
         return result;
@@ -247,62 +262,61 @@ public class MutualFundNavClient {
         if (body == null || body.isEmpty()) {
             return null;
         }
-        Double nav = asDouble(body.get("nav"));
+        String isin = stringVal(body.get("isin"));
+        if (isin == null || !isin.toUpperCase(Locale.ROOT).startsWith("INF")) {
+            return null;
+        }
+        Double nav = doubleVal(body.get("nav"));
         if (nav == null || nav <= 0) {
             return null;
         }
-        String isin = normalize(asString(body.get("isin")));
-        if (isin == null || !isin.startsWith("INF")) {
-            return null;
-        }
-        String schemeName = asString(body.get("schemeName"));
-        LocalDate navDate = parseIsoDate(asString(body.get("navDate")));
-        Double previous = asDouble(body.get("previousNav"));
+        String schemeName = stringVal(body.get("schemeName"));
+        Double previous = doubleVal(body.get("previousNav"));
+        LocalDate navDate = parseDate(stringVal(body.get("navDate")));
         return new MutualFundNavMark(isin, schemeName, nav, previous, navDate);
     }
 
-    static String normalize(String raw) {
+    private static String normalize(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
         return raw.trim().toUpperCase(Locale.ROOT);
     }
 
-    private static String trimSlash(String url) {
-        if (url == null) {
+    private static String trimSlash(String base) {
+        if (base == null || base.isBlank()) {
             return null;
         }
-        String t = url.trim();
+        String t = base.trim();
         while (t.endsWith("/")) {
             t = t.substring(0, t.length() - 1);
         }
-        return t;
+        return t.isEmpty() ? null : t;
     }
 
-    private static String asString(Object value) {
-        if (value == null) {
+    private static String stringVal(Object o) {
+        if (o == null) {
             return null;
         }
-        String s = String.valueOf(value).trim();
+        String s = String.valueOf(o).trim();
         return s.isEmpty() || "null".equalsIgnoreCase(s) ? null : s;
     }
 
-    private static Double asDouble(Object value) {
-        if (value instanceof Number n) {
-            return n.doubleValue();
-        }
-        String s = asString(value);
-        if (s == null) {
+    private static Double doubleVal(Object o) {
+        if (o == null) {
             return null;
         }
+        if (o instanceof Number n) {
+            return n.doubleValue();
+        }
         try {
-            return Double.parseDouble(s);
+            return Double.parseDouble(String.valueOf(o).trim());
         } catch (NumberFormatException e) {
             return null;
         }
     }
 
-    private static LocalDate parseIsoDate(String raw) {
+    private static LocalDate parseDate(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
