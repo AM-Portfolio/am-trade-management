@@ -57,6 +57,7 @@ management:
       prometheus:
         enabled: true
 
+# Prod host comes from Vault AM_MARKET_DATA_API_URL — never bake asrax.in into the jar.
 market-data:
   api:
-    baseUrl: ${AM_MARKET_DATA_API_URL:https://am.asrax.in/market}
+    baseUrl: ${AM_MARKET_DATA_API_URL:}

@@ -38,17 +38,29 @@ server:
     mime-types: application/json,application/xml,text/html,text/plain
     min-response-size: 2048
 
+# Service base URLs come from Vault (AM_* via vault-mappings). Empty = fail closed / skip.
 market-data:
   api:
-    baseUrl: ${AM_MARKET_DATA_API_URL:http://am-market-data:8080}
+    baseUrl: ${AM_MARKET_DATA_API_URL:}
     ohlcEndpoint: /v1/market-data/ohlc
     historical-data-path: ${MARKET_DATA_HISTORICAL_PATH:/v1/market-data/historical-data}
 
-# am-portfolio service integration
+# am-parser MF catalog (EOD NAV + schemeName). Vault: apps/.../am-parser URL → MF_CATALOG_API_URL
+# Tunables override via env (optional Vault keys on am-trade-management).
+mf:
+  catalog:
+    api:
+      url: ${MF_CATALOG_API_URL:}
+    batch-size: ${MF_CATALOG_BATCH_SIZE:200}
+    cache-ttl-minutes: ${MF_CATALOG_CACHE_TTL_MINUTES:10}
+    connect-timeout-ms: ${MF_CATALOG_CONNECT_TIMEOUT_MS:800}
+    read-timeout-ms: ${MF_CATALOG_READ_TIMEOUT_MS:2500}
+
+# am-portfolio (demo ensure + sync-delete). Vault: apps/.../am-portfolio URL → AM_PORTFOLIO_SERVICE_URL
 am:
   portfolio:
     service:
-      url: ${AM_PORTFOLIO_SERVICE_URL:http://am-portfolio:8080}
+      url: ${AM_PORTFOLIO_SERVICE_URL:}
 
 # Internal service-to-service secret (must match am-portfolio's app.jwt.internal-secret)
 # app.jwt.secret must match am-market-data JWT_SECRET for Kafka/m2m batch-search.

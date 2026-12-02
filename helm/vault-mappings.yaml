@@ -41,3 +41,15 @@ vault:
     otel:
       mappings:
         TRACING_SAMPLING_PROBABILITY: "TRACING_SAMPLING_PROBABILITY"
+
+    # Service base URLs live in Vault (HTTPS). Do not hardcode in values.*.yaml.
+    # Vault key on each path is "URL" (same convention as am-portfolio).
+    market:
+      mappings:
+        AM_MARKET_DATA_API_URL: "URL"
+    portfolio:
+      mappings:
+        AM_PORTFOLIO_SERVICE_URL: "URL"
+    parser:
+      mappings:
+        MF_CATALOG_API_URL: "URL"
