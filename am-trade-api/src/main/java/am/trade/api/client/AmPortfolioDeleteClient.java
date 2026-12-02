@@ -33,7 +33,8 @@ public class AmPortfolioDeleteClient {
     @Autowired
     public AmPortfolioDeleteClient(
             RestTemplateBuilder restTemplateBuilder,
-            @Value("${am.portfolio.service.url:http://am-portfolio:8080}") String baseUrl,
+            // Base URL from Vault AM_PORTFOLIO_SERVICE_URL — no hardcoded ClusterIP default.
+            @Value("${am.portfolio.service.url:}") String baseUrl,
             @Value("${app.jwt.internal-secret:}") String internalSecret) {
         this(restTemplateBuilder
                         .setConnectTimeout(Duration.ofSeconds(3))
@@ -47,7 +48,7 @@ public class AmPortfolioDeleteClient {
     AmPortfolioDeleteClient(RestTemplate restTemplate, String baseUrl, String internalSecret) {
         this.baseUrl = baseUrl != null && baseUrl.endsWith("/")
                 ? baseUrl.substring(0, baseUrl.length() - 1)
-                : baseUrl;
+                : (baseUrl != null ? baseUrl : "");
         this.internalSecret = internalSecret != null ? internalSecret : "";
         this.restTemplate = restTemplate;
     }
@@ -62,6 +63,10 @@ public class AmPortfolioDeleteClient {
         }
         if (ownerId == null || ownerId.isBlank()) {
             throw new IllegalArgumentException("ownerId required");
+        }
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new IllegalStateException(
+                    "am.portfolio.service.url unset - cannot sync-delete portfolio-only book on am-portfolio");
         }
         if (internalSecret.isBlank()) {
             throw new IllegalStateException(

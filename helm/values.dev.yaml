@@ -33,6 +33,11 @@ global:
         path: "apps/data/dev/services/am-identity"
       service-oauth:
         path: "apps/data/dev/services/am-trade-management"
+      # HTTPS service URLs from Vault key URL (see vault-mappings.yaml).
+      market:
+        path: "apps/data/dev/services/am-market-data"
+      portfolio:
+        path: "apps/data/dev/services/am-portfolio"
       parser:
         path: "apps/data/dev/services/am-parser"
 
@@ -73,11 +78,9 @@ ingress:
 
 env:
   SPRING_PROFILES_ACTIVE: "dev"
-  # Dig K8s release names are *-dev (see am-gitops/dev/apps).
-  AM_MARKET_DATA_API_URL: "http://am-market-data-dev:8080"
-  AM_PORTFOLIO_SERVICE_URL: "http://am-portfolio-dev:8080"
-  # am-parser MF catalog (schemeName + EOD NAV). Vault URL overrides when present.
-  MF_CATALOG_API_URL: "http://am-parser-dev:8080"
+  # AM_MARKET_DATA_API_URL / AM_PORTFOLIO_SERVICE_URL / MF_CATALOG_API_URL come from Vault
+  # (vault-mappings.yaml → apps/data/dev/services/{am-market-data,am-portfolio,am-parser} URL).
+  # Do not hardcode HTTP ClusterIP hosts here — Vault must hold HTTPS gateway bases.
   # Enable Kafka so portfolio/trade sync events are published
   AM_TRADE_KAFKA_ENABLED: "true"
   KAFKA_BOOTSTRAP_SERVERS: "kafka.infra-dev.svc.cluster.local:9092"

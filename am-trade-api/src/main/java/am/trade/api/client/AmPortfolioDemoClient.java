@@ -32,7 +32,8 @@ public class AmPortfolioDemoClient {
     @Autowired
     public AmPortfolioDemoClient(
             RestTemplateBuilder restTemplateBuilder,
-            @Value("${am.portfolio.service.url:http://am-portfolio:8080}") String baseUrl,
+            // Base URL from Vault AM_PORTFOLIO_SERVICE_URL — no hardcoded ClusterIP default.
+            @Value("${am.portfolio.service.url:}") String baseUrl,
             @Value("${app.jwt.internal-secret:}") String internalSecret) {
         this(restTemplateBuilder
                         .setConnectTimeout(Duration.ofSeconds(3))
@@ -46,7 +47,7 @@ public class AmPortfolioDemoClient {
     AmPortfolioDemoClient(RestTemplate restTemplate, String baseUrl, String internalSecret) {
         this.baseUrl = baseUrl != null && baseUrl.endsWith("/")
                 ? baseUrl.substring(0, baseUrl.length() - 1)
-                : baseUrl;
+                : (baseUrl != null ? baseUrl : "");
         this.internalSecret = internalSecret != null ? internalSecret : "";
         this.restTemplate = restTemplate;
     }
@@ -56,6 +57,10 @@ public class AmPortfolioDemoClient {
      */
     public String ensurePersonalDemoId(String ownerId) {
         if (ownerId == null || ownerId.isBlank()) {
+            return null;
+        }
+        if (baseUrl == null || baseUrl.isBlank()) {
+            log.warn("am.portfolio.service.url unset - cannot ensure personal DEMO on am-portfolio");
             return null;
         }
         if (internalSecret.isBlank()) {

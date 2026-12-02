@@ -39,8 +39,12 @@ vault:
   secretPaths:
     auth:
       path: apps/data/preprod/services/am-auth
-    market-data:
+    market:
       path: apps/data/preprod/services/am-market-data
+    portfolio:
+      path: apps/data/preprod/services/am-portfolio
+    parser:
+      path: apps/data/preprod/services/am-parser
     mongo:
       path: apps/data/preprod/infra/mongodb
     kafka:

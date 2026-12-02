@@ -68,4 +68,12 @@ class AmPortfolioDeleteClientTest {
         assertThrows(IllegalStateException.class,
                 () -> noSecret.deleteBrokerPortfolio("pid-1", "owner-1"));
     }
+
+    @Test
+    void deleteBrokerPortfolio_blankBaseUrl_throws() {
+        AmPortfolioDeleteClient noUrl = new AmPortfolioDeleteClient(
+                new RestTemplate(), "", "test-internal-secret");
+        assertThrows(IllegalStateException.class,
+                () -> noUrl.deleteBrokerPortfolio("pid-1", "owner-1"));
+    }
 }
