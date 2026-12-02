@@ -282,4 +282,55 @@ class PortfolioSummaryServiceImplNormalizeTest {
             assertTrue(ex.getMessage().contains("Owner ID"));
         }
     }
+
+    @Test
+    void dropEmptyCdslAggregatorShells_hidesEmptyCasKeepsZerodha() {
+        PortfolioModel cas = PortfolioModel.builder()
+                .portfolioId(UUID.randomUUID().toString())
+                .name("CDSL CAS")
+                .tradeIds(List.of())
+                .build();
+        PortfolioModel zerodha = PortfolioModel.builder()
+                .portfolioId(UUID.randomUUID().toString())
+                .name("Zerodha")
+                .tradeIds(List.of("z1", "z2"))
+                .build();
+        PortfolioModel valuedResidual = PortfolioModel.builder()
+                .portfolioId(UUID.randomUUID().toString())
+                .name("CDSL CAS")
+                .tradeIds(List.of("r1"))
+                .build();
+
+        List<PortfolioModel> out = service.dropEmptyCdslAggregatorShells(
+                List.of(cas, zerodha, valuedResidual));
+
+        assertEquals(2, out.size());
+        assertTrue(out.stream().anyMatch(p -> "Zerodha".equals(p.getName())));
+        assertTrue(out.stream().anyMatch(p -> "CDSL CAS".equals(p.getName())
+                && p.getTradeIds() != null && !p.getTradeIds().isEmpty()));
+    }
+
+    @Test
+    void getPortfolioSummaries_hidesEmptyCdslCas() {
+        String owner = "owner-" + UUID.randomUUID();
+        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(
+                PortfolioModel.builder()
+                        .portfolioId(UUID.randomUUID().toString())
+                        .name("CDSL CAS")
+                        .ownerId(owner)
+                        .tradeIds(List.of())
+                        .build(),
+                PortfolioModel.builder()
+                        .portfolioId(UUID.randomUUID().toString())
+                        .name("Zerodha")
+                        .ownerId(owner)
+                        .tradeIds(List.of("z1"))
+                        .build()));
+
+        List<PortfolioModel> out = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(1, out.size());
+        assertEquals("Zerodha", out.get(0).getName());
+    }
 }

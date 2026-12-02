@@ -6,6 +6,7 @@ import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.AssetAllocation;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.util.CdslAggregatorBooks;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
 import am.trade.services.service.impl.TradeProcessingServiceImpl;
@@ -209,6 +210,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         }
 
         portfolios = normalizeOwnerPortfolios(portfolios, ownerId);
+        portfolios = dropEmptyCdslAggregatorShells(portfolios);
 
         // Personal DEMO stubs persisted on inject must not survive once am-portfolio
         // soft-hides Demo (real broker present → ensure returns null).
@@ -316,6 +318,30 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
             } else {
                 out.add(p);
             }
+        }
+        return out;
+    }
+
+    /**
+     * Hide empty CDSL CAS residual shells from discovery cards (mirrors AccountsHub).
+     * Valued residual books with trades still surface.
+     */
+    List<PortfolioModel> dropEmptyCdslAggregatorShells(List<PortfolioModel> portfolios) {
+        if (portfolios == null || portfolios.isEmpty()) {
+            return portfolios == null ? List.of() : portfolios;
+        }
+        List<PortfolioModel> out = new ArrayList<>();
+        for (PortfolioModel p : portfolios) {
+            if (p == null) {
+                continue;
+            }
+            if (CdslAggregatorBooks.looksLikeCdslAggregator(p.getName(), null)
+                    && CdslAggregatorBooks.isEmptyTradeShell(p)) {
+                log.info("Hiding empty CDSL aggregator shell portfolioId={} name={}",
+                        p.getPortfolioId(), p.getName());
+                continue;
+            }
+            out.add(p);
         }
         return out;
     }

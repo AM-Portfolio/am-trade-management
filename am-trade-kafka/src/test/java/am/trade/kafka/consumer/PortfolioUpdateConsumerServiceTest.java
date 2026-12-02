@@ -25,7 +25,9 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -213,5 +215,148 @@ class PortfolioUpdateConsumerServiceTest {
         verify(acknowledgment).acknowledge();
         verify(portfolioService, never()).savePortfolio(any());
         verify(tradeDetailsService, never()).saveAllTradeDetails(anyList());
+    }
+
+    @Test
+    void isEmptyCdslAggregatorClear_emptyCdslCas() {
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .name("CDSL CAS")
+                .brokerType("CDSL")
+                .equities(List.of())
+                .build();
+        assertTrue(PortfolioUpdateConsumerService.isEmptyCdslAggregatorClear(event));
+    }
+
+    @Test
+    void isEmptyCdslAggregatorClear_withEquities_false() {
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .name("CDSL CAS")
+                .brokerType("CDSL")
+                .equities(List.of(InboundEquityModel.builder().symbol("INFY").quantity(1.0).build()))
+                .build();
+        assertFalse(PortfolioUpdateConsumerService.isEmptyCdslAggregatorClear(event));
+    }
+
+    @Test
+    void processInbound_emptyCdslCas_doesNotCreateShell() {
+        String owner = "user-1";
+        String casId = UUID.randomUUID().toString();
+        when(portfolioService.findByPortfolioId(casId)).thenReturn(Optional.empty());
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of());
+
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .id(UUID.randomUUID())
+                .portfolioId(casId)
+                .userId(owner)
+                .name("CDSL CAS")
+                .brokerType("CDSL")
+                .action("UPDATE")
+                .source("DOCUMENT")
+                .equities(List.of())
+                .build();
+
+        ReflectionTestUtils.invokeMethod(consumer, "processInboundPortfolioEvent", event);
+
+        verify(portfolioService, never()).savePortfolio(any());
+        verify(tradeDetailsService, never()).saveAllTradeDetails(anyList());
+        verify(portfolioService, never()).deleteByPortfolioId(anyString());
+    }
+
+    @Test
+    void processInbound_emptyCdslCas_deletesExistingEmptyShell() {
+        String owner = "user-1";
+        String casId = "cdsl-cas-shell";
+        when(portfolioService.findByPortfolioId(casId)).thenReturn(Optional.of(
+                PortfolioModel.builder()
+                        .portfolioId(casId)
+                        .name("CDSL CAS")
+                        .ownerId(owner)
+                        .tradeIds(List.of())
+                        .build()));
+        when(tradeSummaryService.findBasicByPortfolioId(casId)).thenReturn(List.of());
+
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .id(UUID.randomUUID())
+                .portfolioId(casId)
+                .userId(owner)
+                .name("CDSL CAS")
+                .brokerType("CDSL")
+                .action("UPDATE")
+                .source("DOCUMENT")
+                .equities(List.of())
+                .build();
+
+        ReflectionTestUtils.invokeMethod(consumer, "processInboundPortfolioEvent", event);
+
+        verify(portfolioService, never()).savePortfolio(any());
+        verify(portfolioService).deleteByPortfolioId(casId);
+        verify(tradeDetailsService).deleteByPortfolioId(casId);
+    }
+
+    @Test
+    void processInbound_cdslResidualWithEquities_stillUpserts() {
+        String owner = "user-1";
+        String casId = UUID.randomUUID().toString();
+        when(portfolioService.findByPortfolioId(casId)).thenReturn(Optional.empty());
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of());
+        when(portfolioService.savePortfolio(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(tradeDetailsService.findModelsByPortfolioId(casId)).thenReturn(new ArrayList<>());
+        when(tradeDetailsService.saveAllTradeDetails(anyList())).thenAnswer(inv -> {
+            List<TradeDetails> saved = inv.getArgument(0);
+            return saved == null ? List.of() : new ArrayList<>(saved);
+        });
+
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .id(UUID.randomUUID())
+                .portfolioId(casId)
+                .userId(owner)
+                .name("CDSL CAS")
+                .brokerType("CDSL")
+                .action("UPDATE")
+                .source("DOCUMENT")
+                .equities(List.of(InboundEquityModel.builder()
+                        .symbol("UNMAPPED")
+                        .quantity(5.0)
+                        .avgBuyingPrice(10.0)
+                        .build()))
+                .build();
+
+        ReflectionTestUtils.invokeMethod(consumer, "processInboundPortfolioEvent", event);
+
+        verify(portfolioService).savePortfolio(any());
+        verify(tradeDetailsService).saveAllTradeDetails(anyList());
+    }
+
+    @Test
+    void processInbound_zerodhaWithEquities_unchanged() throws Exception {
+        String owner = "user-1";
+        String zId = "zerodha-id";
+        when(portfolioService.findByPortfolioId(zId)).thenReturn(Optional.of(
+                PortfolioModel.builder().portfolioId(zId).name("Zerodha").ownerId(owner).build()));
+        when(tradeDetailsService.findModelsByPortfolioId(zId)).thenReturn(new ArrayList<>());
+        when(tradeDetailsService.saveAllTradeDetails(anyList())).thenAnswer(inv -> {
+            List<TradeDetails> saved = inv.getArgument(0);
+            return saved == null ? List.of() : new ArrayList<>(saved);
+        });
+
+        PortfolioUpdateInboundEvent event = PortfolioUpdateInboundEvent.builder()
+                .id(UUID.randomUUID())
+                .portfolioId(zId)
+                .userId(owner)
+                .name("Zerodha")
+                .brokerType("ZERODHA")
+                .action("UPDATE")
+                .source("DOCUMENT")
+                .equities(List.of(InboundEquityModel.builder()
+                        .symbol("RELIANCE")
+                        .quantity(10.0)
+                        .avgBuyingPrice(100.0)
+                        .build()))
+                .build();
+
+        ReflectionTestUtils.invokeMethod(consumer, "processInboundPortfolioEvent", event);
+
+        verify(tradeDetailsService).saveAllTradeDetails(anyList());
+        verify(portfolioService, never()).deleteByPortfolioId(anyString());
     }
 }

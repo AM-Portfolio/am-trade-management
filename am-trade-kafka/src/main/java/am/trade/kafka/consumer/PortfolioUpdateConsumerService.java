@@ -3,6 +3,7 @@ package am.trade.kafka.consumer;
 import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.util.CdslAggregatorBooks;
 import am.trade.models.enums.TradePositionType;
 import am.trade.models.enums.TradeStatus;
 import am.trade.models.kafka.inbound.InboundEquityModel;
@@ -177,6 +178,55 @@ public class PortfolioUpdateConsumerService {
     }
 
     /**
+     * Empty residual clear from CDSL fanout: no equities and CDSL aggregator name/broker.
+     * Named DP books (Zerodha, etc.) and residual books that still carry holdings are excluded.
+     */
+    static boolean isEmptyCdslAggregatorClear(PortfolioUpdateInboundEvent event) {
+        if (event == null) {
+            return false;
+        }
+        boolean noEquities = event.getEquities() == null || event.getEquities().isEmpty();
+        if (!noEquities) {
+            return false;
+        }
+        return CdslAggregatorBooks.looksLikeCdslAggregator(event.getName(), event.getBrokerType());
+    }
+
+    /**
+     * Removes an existing empty CDSL CAS Trade shell (by event portfolioId or same-name owner row).
+     */
+    private void deleteEmptyCdslAggregatorShell(String portfolioId, String userId, String name) {
+        try {
+            Optional<PortfolioModel> byId = portfolioService.findByPortfolioId(portfolioId);
+            if (byId.isPresent()
+                    && CdslAggregatorBooks.isEmptyTradeShell(byId.get())
+                    && (byId.get().getOwnerId() == null || userId.equals(byId.get().getOwnerId()))) {
+                deleteOwnedPortfolio(portfolioId, userId);
+                return;
+            }
+            List<PortfolioModel> owned = portfolioService.findByOwnerId(userId);
+            if (owned == null) {
+                return;
+            }
+            String wantName = name != null && !name.isBlank() ? name.trim() : "CDSL CAS";
+            for (PortfolioModel p : owned) {
+                if (p == null || p.getPortfolioId() == null) {
+                    continue;
+                }
+                if (!CdslAggregatorBooks.looksLikeCdslAggregator(p.getName(), null)
+                        && (p.getName() == null || !p.getName().trim().equalsIgnoreCase(wantName))) {
+                    continue;
+                }
+                if (CdslAggregatorBooks.isEmptyTradeShell(p)) {
+                    deleteOwnedPortfolio(p.getPortfolioId(), userId);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Failed to delete empty CDSL shell for userId={}: {}", userId, e.getMessage());
+        }
+    }
+
+    /**
      * Deletes only when the event user owns the portfolio (or owns orphan trades for that id).
      */
     private void deleteOwnedPortfolio(String portfolioId, String userId) {
@@ -226,6 +276,15 @@ public class PortfolioUpdateConsumerService {
 
         if ("DELETE".equalsIgnoreCase(event.getAction())) {
             deleteOwnedPortfolio(portfolioId, userId);
+            return;
+        }
+
+        // CDSL fanout always emits an empty residual/clear ("CDSL CAS") for am-portfolio
+        // stale wipe. Do not create/keep that empty shell on Trade (ghost ₹0 card).
+        if (isEmptyCdslAggregatorClear(event)) {
+            deleteEmptyCdslAggregatorShell(portfolioId, userId, event.getName());
+            log.info("Skipped empty CDSL aggregator clear for Trade (no upsert). name={} EventId={}",
+                    event.getName(), event.getId());
             return;
         }
 
