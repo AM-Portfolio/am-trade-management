@@ -104,4 +104,94 @@ class PortfolioSyncInstrumentResolverImplTest {
         resolver.resolveForSync(List.of());
         verify(marketDataApiClient, never()).resolveTickersByIsins(anyList());
     }
+
+    @Test
+    void resolveForSync_schemeMfIsin_humanNameSkipsMarketData() {
+        String mfIsin = "INF247L01999";
+        TradeDetails trade = TradeDetails.builder()
+                .tradeId("t-mf")
+                .symbol("829REC34")
+                .instrumentInfo(InstrumentInfo.builder()
+                        .isin(mfIsin)
+                        .description("MOTILAL OSWAL AMC LTD#MOTILAL OSWAL MF- MOTILAL OSWAL SMALL CAP FUND-DIRECT-GROWTH")
+                        .build())
+                .build();
+
+        resolver.resolveForSync(trade);
+
+        assertEquals(mfIsin, trade.getInstrumentInfo().getIsin());
+        // Symbol/Company must be human fund name — not INF* or REC poison.
+        org.junit.jupiter.api.Assertions.assertFalse(
+                trade.getSymbol().startsWith("INF"),
+                "symbol should not be bare ISIN: " + trade.getSymbol());
+        org.junit.jupiter.api.Assertions.assertFalse(
+                "829REC34".equalsIgnoreCase(trade.getSymbol()));
+        org.junit.jupiter.api.Assertions.assertTrue(
+                trade.getInstrumentInfo().getDescription().toUpperCase().contains("SMALL CAP"));
+        verify(marketDataApiClient, never()).resolveTickersByIsins(anyList());
+        verify(marketDataApiClient, never()).resolveTickersByQueries(anyList(), anyList());
+    }
+
+    @Test
+    void resolveForSync_schemeMfSymbolOnly_replacesIsinWithFallbackLabel() {
+        String mfIsin = "INF194KB1AL4";
+        TradeDetails trade = TradeDetails.builder()
+                .tradeId("t-mf-sym")
+                .symbol(mfIsin)
+                .instrumentInfo(InstrumentInfo.builder().isin(mfIsin).build())
+                .build();
+
+        resolver.resolveForSync(List.of(trade));
+
+        assertEquals(mfIsin, trade.getInstrumentInfo().getIsin());
+        // No broker description → ISIN remains last-resort display label.
+        assertEquals(mfIsin, trade.getSymbol());
+        verify(marketDataApiClient, never()).resolveTickersByIsins(anyList());
+    }
+
+    @Test
+    void resolveForSync_poisonedRecLimitedDescription_dropsIssuerLabel() {
+        String mfIsin = "INF194KB1AL4";
+        TradeDetails trade = TradeDetails.builder()
+                .tradeId("t-mf-poison")
+                .symbol("829REC34")
+                .instrumentInfo(InstrumentInfo.builder()
+                        .isin(mfIsin)
+                        .description("REC LIMITED")
+                        .build())
+                .build();
+
+        resolver.resolveForSync(trade);
+
+        assertEquals(mfIsin, trade.getInstrumentInfo().getIsin());
+        assertEquals(mfIsin, trade.getSymbol());
+        assertEquals(mfIsin, trade.getInstrumentInfo().getDescription());
+        verify(marketDataApiClient, never()).resolveTickersByIsins(anyList());
+        verify(marketDataApiClient, never()).resolveTickersByQueries(anyList(), anyList());
+    }
+
+    @Test
+    void resolveForSync_realRecEquity_stillUsesMarketData() {
+        String recIsin = "INE020B01018";
+        TradeDetails trade = TradeDetails.builder()
+                .tradeId("t-rec")
+                .symbol(recIsin)
+                .instrumentInfo(InstrumentInfo.builder()
+                        .isin(recIsin)
+                        .description("REC Limited")
+                        .build())
+                .build();
+
+        when(validationUtils.isValidIsin(recIsin)).thenReturn(true);
+        when(validationUtils.isValidIsin("RECLTD")).thenReturn(false);
+        when(marketDataApiClient.resolveTickersByIsins(List.of(recIsin)))
+                .thenReturn(Map.of(recIsin, Map.of(
+                        "symbol", "RECLTD",
+                        "description", "REC Limited")));
+
+        resolver.resolveForSync(trade);
+
+        assertEquals("RECLTD", trade.getSymbol());
+        verify(marketDataApiClient).resolveTickersByIsins(List.of(recIsin));
+    }
 }
