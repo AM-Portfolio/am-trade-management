@@ -54,6 +54,22 @@ import java.util.ArrayList;
 public class TradeManagementServiceImpl implements TradeManagementService {
 
     private static final int DECIMAL_SCALE = 4;
+
+    private static BigDecimal resolveEntryUnitCost(TradeDetails trade, BigDecimal quantity) {
+        var entry = trade.getEntryInfo();
+        if (entry == null) {
+            return null;
+        }
+        BigDecimal price = entry.getPrice();
+        if (price != null && price.signum() > 0) {
+            return price;
+        }
+        BigDecimal total = entry.getTotalValue();
+        if (total == null || total.signum() <= 0 || quantity.signum() <= 0) {
+            return null;
+        }
+        return total.divide(quantity, java.math.MathContext.DECIMAL128);
+    }
     private static final RoundingMode ROUNDING_MODE = RoundingMode.HALF_UP;
     /**
      * Entry vs LTP ratios beyond this look like scale/statement errors (e.g. BSE ₹36.81 vs ₹3665 ≈ 100×),
@@ -486,7 +502,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     healZeroCost.add(trade);
                 }
 
-                BigDecimal entryPrice = trade.getEntryInfo() != null ? trade.getEntryInfo().getPrice() : null;
+                BigDecimal entryPrice = resolveEntryUnitCost(trade, quantity);
                 boolean hasCost = entryPrice != null && entryPrice.compareTo(BigDecimal.ZERO) > 0;
                 BigDecimal importMark = trade.getImportMarkPrice();
                 boolean hasImportMark = importMark != null && importMark.compareTo(BigDecimal.ZERO) > 0;
@@ -667,7 +683,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                                     .multiply(BigDecimal.valueOf(100)));
                 }
 
-                BigDecimal entryPrice = trade.getEntryInfo() != null ? trade.getEntryInfo().getPrice() : null;
+                BigDecimal entryPrice = resolveEntryUnitCost(trade, quantity);
                 boolean hasCost = entryPrice != null && entryPrice.compareTo(BigDecimal.ZERO) > 0;
                 BigDecimal importMark = trade.getImportMarkPrice();
                 boolean hasImportMark = importMark != null && importMark.compareTo(BigDecimal.ZERO) > 0;
