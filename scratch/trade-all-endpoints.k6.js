@@ -91,6 +91,7 @@ const ENDPOINTS = [
   'DELETE /v1/trades/details/{tradeId}',
   // Trade Management Calendar & Paginated (6)
   'GET /v1/trades/calendar/day',
+  'GET /v1/trades/calendar/latest-activity',
   'GET /v1/trades/calendar/month',
   'GET /v1/trades/calendar/quarter',
   'GET /v1/trades/calendar/financial-year',
@@ -309,6 +310,7 @@ export default function () {
   });
 
   group('Trade Management Calendar', () => {
+    hit('GET /v1/trades/calendar/latest-activity', 'GET', `/v1/trades/calendar/latest-activity?portfolioId=${pid}`, null, { okStatuses: [200, 204] });
     hit('GET /v1/trades/calendar/day', 'GET', `/v1/trades/calendar/day?date=${encodeURIComponent(date)}&portfolioId=${pid}`);
     hit('GET /v1/trades/calendar/month', 'GET', `/v1/trades/calendar/month?year=${year}&month=${month}&portfolioId=${pid}`);
     hit('GET /v1/trades/calendar/quarter', 'GET', `/v1/trades/calendar/quarter?year=${year}&quarter=${quarter}&portfolioId=${pid}`);

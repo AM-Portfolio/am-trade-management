@@ -14,6 +14,8 @@ import java.util.Optional;
  * Custom repository interface for returning TradeDetails domain models directly
  */
 public interface TradeDetailsService {
+
+    Optional<LocalDateTime> findLatestEntryTimestamp(String userId, String portfolioId, List<String> excludedPortfolioIds);
     
     Optional<TradeDetails> findModelById(String id);
     

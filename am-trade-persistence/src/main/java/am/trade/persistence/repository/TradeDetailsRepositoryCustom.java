@@ -7,8 +7,12 @@ import org.springframework.data.domain.Pageable;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 public interface TradeDetailsRepositoryCustom {
+
+    Optional<LocalDateTime> findLatestEntryTimestamp(String userId, String portfolioId, List<String> excludedPortfolioIds);
+
     Page<TradeDetailsEntity> findByFilters(
             String userId,
             List<String> portfolioIds,

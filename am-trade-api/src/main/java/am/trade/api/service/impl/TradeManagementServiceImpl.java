@@ -1,5 +1,6 @@
 package am.trade.api.service.impl;
 
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
@@ -24,6 +25,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -96,6 +98,22 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     private final am.trade.services.service.PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
     private final MutualFundNavClient mutualFundNavClient;
     private final CacheManager cacheManager;
+
+    @Override
+    public Optional<CalendarLatestActivity> getLatestCalendarActivity(String portfolioId) {
+        String userId = com.am.security.context.UserContext.getUserIdOrThrow();
+        String scopedPortfolio = StringUtils.hasText(portfolioId) ? portfolioId : null;
+        List<String> paperPortfolioIds = scopedPortfolio == null
+                ? portfolioRepository.findByOwnerId(userId).stream()
+                        .filter(portfolio -> "PAPER".equalsIgnoreCase(portfolio.getKind()))
+                        .map(PortfolioEntity::getPortfolioId)
+                        .toList()
+                : List.of();
+
+        return tradeDetailsService.findLatestEntryTimestamp(userId, scopedPortfolio, paperPortfolioIds)
+                .map(LocalDateTime::toLocalDate)
+                .map(date -> new CalendarLatestActivity(date, date.getYear(), date.getMonthValue()));
+    }
 
     @Override
     public Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId) {

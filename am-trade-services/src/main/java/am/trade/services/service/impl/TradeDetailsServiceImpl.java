@@ -332,6 +332,12 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
     }
 
     @Override
+    public Optional<LocalDateTime> findLatestEntryTimestamp(
+            String userId, String portfolioId, List<String> excludedPortfolioIds) {
+        return tradeDetailsRepository.findLatestEntryTimestamp(userId, portfolioId, excludedPortfolioIds);
+    }
+
+    @Override
     public List<TradeDetails> findByUserIdAndPortfolioIdAndEntryInfoTimestampBetween(String userId, String portfolioId, LocalDateTime startDate, LocalDateTime endDate) {
         log.debug("Finding trade details by user ID: {}, portfolio ID: {} and entry date between {} and {}", userId, portfolioId, startDate, endDate);
         return tradeDetailsRepository.findByUserIdAndPortfolioIdAndEntryInfoTimestampBetween(userId, portfolioId, startDate, endDate).stream()

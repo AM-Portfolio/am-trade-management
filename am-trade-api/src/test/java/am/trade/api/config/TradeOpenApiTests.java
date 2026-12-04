@@ -1,9 +1,12 @@
 package am.trade.api.config;
 
 import am.trade.api.controller.PortfolioSummaryController;
+import am.trade.api.controller.TradeManagementController;
 import am.trade.api.client.AmPortfolioDemoClient;
 import am.trade.api.service.TradeApiService;
+import am.trade.api.service.TradeManagementService;
 import am.trade.api.service.impl.PortfolioSummaryServiceImpl;
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
@@ -22,6 +25,7 @@ import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -31,9 +35,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(controllers = PortfolioSummaryController.class, properties = "springdoc.api-docs.path=/api-docs")
+@WebMvcTest(controllers = {PortfolioSummaryController.class, TradeManagementController.class},
+        properties = "springdoc.api-docs.path=/api-docs")
 @ContextConfiguration(classes = {
-        PortfolioSummaryController.class, PortfolioSummaryServiceImpl.class, GlobalExceptionHandler.class
+        PortfolioSummaryController.class, PortfolioSummaryServiceImpl.class,
+        TradeManagementController.class, GlobalExceptionHandler.class
 })
 @ImportAutoConfiguration({
         SpringDocConfiguration.class, SpringDocConfigProperties.class, SpringDocWebMvcConfiguration.class
@@ -55,12 +61,31 @@ class TradeOpenApiTests {
     @MockitoBean
     private TradeApiService tradeApiService;
 
+    @MockitoBean
+    private TradeManagementService tradeManagementService;
+
     @Test
     void generatesOpenApiWithTradeExceptionAdviceEnabled() throws Exception {
         mvc.perform(get("/api-docs"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.openapi").isString())
-                .andExpect(jsonPath("$.paths['/v1/portfolio-summary/{portfolioId}/performance'].get").exists());
+                .andExpect(jsonPath("$.paths['/v1/portfolio-summary/{portfolioId}/performance'].get").exists())
+                .andExpect(jsonPath("$.paths['/v1/trades/calendar/latest-activity'].get").exists());
+    }
+
+    @Test
+    void calendarLatestActivityReturnsTheUiContract() throws Exception {
+        when(tradeManagementService.getLatestCalendarActivity("fixture")).thenReturn(Optional.of(
+                new CalendarLatestActivity(LocalDate.of(2026, 12, 3), 2026, 12)));
+        when(tradeManagementService.getLatestCalendarActivity("empty")).thenReturn(Optional.empty());
+
+        mvc.perform(get("/v1/trades/calendar/latest-activity").param("portfolioId", "fixture"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.lastTradeDate").value("2026-12-03"))
+                .andExpect(jsonPath("$.year").value(2026))
+                .andExpect(jsonPath("$.month").value(12));
+        mvc.perform(get("/v1/trades/calendar/latest-activity").param("portfolioId", "empty"))
+                .andExpect(status().isNoContent());
     }
 
     @Test

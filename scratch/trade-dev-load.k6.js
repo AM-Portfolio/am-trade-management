@@ -29,6 +29,7 @@ const routes = inventorySuite ? [
   ['GET /v2/trades/details/portfolio/{portfolioId}', `/v2/trades/details/portfolio/${id}?size=20`],
   ['GET /v1/trades/portfolio-details/{portfolioId}', `/v1/trades/portfolio-details/${id}?size=20`],
   ['GET /v1/trades/filter', `/v1/trades/filter?portfolioIds=${id}&${range}&size=20`],
+  ['GET /v1/trades/calendar/latest-activity', `/v1/trades/calendar/latest-activity?portfolioId=${id}`],
   ['GET /v1/trades/calendar/day', `/v1/trades/calendar/day?date=${date}&portfolioId=${id}`],
   ['GET /v1/trades/calendar/month', `/v1/trades/calendar/month?year=${year}&month=${month}&portfolioId=${id}`],
   ['GET /v1/trades/calendar/quarter', `/v1/trades/calendar/quarter?year=${year}&quarter=${quarter}&portfolioId=${id}`],

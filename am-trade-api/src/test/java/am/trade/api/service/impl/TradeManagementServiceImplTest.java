@@ -1,9 +1,11 @@
 package am.trade.api.service.impl;
 
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.TradeDetails;
 import am.trade.common.models.market.MarketDataResponse;
 import am.trade.models.enums.TradeStatus;
+import am.trade.persistence.entity.PortfolioEntity;
 import am.trade.services.service.TradeDetailsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,6 +25,7 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,6 +73,28 @@ class TradeManagementServiceImplTest {
     @org.junit.jupiter.api.AfterEach
     void tearDown() {
         com.am.security.context.UserContext.clear();
+    }
+
+    @Test
+    void latestCalendarActivityUsesAuthenticatedUserAndSelectedPortfolio() {
+        LocalDate date = LocalDate.of(2026, 12, 3);
+        when(tradeDetailsService.findLatestEntryTimestamp("test-user", "fixture", List.of()))
+                .thenReturn(Optional.of(date.atTime(20, 30)));
+
+        assertEquals(Optional.of(new CalendarLatestActivity(date, 2026, 12)),
+                tradeManagementService.getLatestCalendarActivity("fixture"));
+    }
+
+    @Test
+    void latestCalendarActivityExcludesPaperPortfoliosFromAllPortfoliosView() {
+        when(portfolioRepository.findByOwnerId("test-user")).thenReturn(List.of(
+                PortfolioEntity.builder().portfolioId("paper").kind("PAPER").build(),
+                PortfolioEntity.builder().portfolioId("live").build()));
+        when(tradeDetailsService.findLatestEntryTimestamp("test-user", null, List.of("paper")))
+                .thenReturn(Optional.empty());
+
+        assertTrue(tradeManagementService.getLatestCalendarActivity(null).isEmpty());
+        verify(tradeDetailsService).findLatestEntryTimestamp("test-user", null, List.of("paper"));
     }
 
     @Test
