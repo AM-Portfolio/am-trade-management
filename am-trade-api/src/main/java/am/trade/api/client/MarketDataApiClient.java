@@ -24,6 +24,7 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.beans.factory.annotation.Value;
 
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -40,6 +41,7 @@ public class MarketDataApiClient {
     /** Refresh service JWT a minute before expiry. */
     private static final long SERVICE_TOKEN_TTL_MS = TimeUnit.HOURS.toMillis(1);
     private static final long SERVICE_TOKEN_REFRESH_SKEW_MS = TimeUnit.MINUTES.toMillis(1);
+    private static final int HISTORICAL_SYMBOL_BATCH_SIZE = 20;
 
     private final MarketDataApiConfig config;
     private final RestTemplate restTemplate;
@@ -253,66 +255,85 @@ public class MarketDataApiClient {
      * Close on/near {@code asOf} for import-mark backfill. Never use live LTP.
      * Returns null when hist is unavailable — caller must leave overall P&L unset.
      */
-    public Double getCloseOnOrBefore(String symbol, java.time.LocalDate asOf) {
+    public Double getCloseOnOrBefore(String symbol, LocalDate asOf) {
         if (symbol == null || symbol.isBlank() || asOf == null) {
             return null;
         }
         String clean = symbol.contains(":") ? symbol.substring(symbol.lastIndexOf(':') + 1) : symbol.trim();
+        return getClosesOnOrBefore(List.of(clean), asOf).get(clean);
+    }
+
+    /** Fetch distinct equity symbols for one date, preserving the single-symbol lookback window. */
+    public Map<String, Double> getClosesOnOrBefore(List<String> symbols, LocalDate asOf) {
+        Map<String, Double> closes = new HashMap<>();
+        if (asOf == null || symbols.isEmpty()) {
+            return closes;
+        }
+        for (int start = 0; start < symbols.size(); start += HISTORICAL_SYMBOL_BATCH_SIZE) {
+            List<String> batch = symbols.subList(start, Math.min(start + HISTORICAL_SYMBOL_BATCH_SIZE, symbols.size()));
+            fetchHistoricalCloses(batch, asOf, closes);
+        }
+        return closes;
+    }
+
+    private void fetchHistoricalCloses(List<String> symbols, LocalDate asOf, Map<String, Double> closes) {
         String path = config.getHistoricalDataPath() != null
                 ? config.getHistoricalDataPath()
                 : "/v1/market-data/historical-data";
         try {
             java.util.Map<String, Object> body = new HashMap<>();
-            body.put("symbols", clean);
+            body.put("symbols", String.join(",", symbols));
             body.put("from", asOf.minusDays(7).toString());
             body.put("to", asOf.toString());
             body.put("interval", "day");
             body.put("instrumentType", "EQ");
             JsonNode responseNode = restTemplate.postForObject(path, body, JsonNode.class);
             if (responseNode == null) {
-                return null;
+                return;
             }
             JsonNode data = responseNode.has("data") ? responseNode.get("data") : responseNode;
-            JsonNode series = data.get(clean);
-            if (series == null) {
-                // try prefixed keys
-                var fields = data.fields();
-                while (fields.hasNext()) {
-                    var e = fields.next();
-                    if (e.getKey().endsWith(":" + clean) || e.getKey().equalsIgnoreCase(clean)) {
-                        series = e.getValue();
-                        break;
-                    }
+            for (String symbol : symbols) {
+                Double close = historicalClose(data, symbol, asOf);
+                if (close != null) {
+                    closes.put(symbol, close);
                 }
             }
-            if (series == null) {
-                return null;
-            }
-            JsonNode candles = series.isArray() ? series
-                    : (series.has("candles") ? series.get("candles")
-                    : (series.has("data") ? series.get("data") : null));
-            if (candles == null || !candles.isArray() || candles.isEmpty()) {
-                return null;
-            }
-            // Walk newest→oldest; pick last close on or before asOf.
-            Double best = null;
-            for (int i = candles.size() - 1; i >= 0; i--) {
-                JsonNode bar = candles.get(i);
-                Double close = readClose(bar);
-                if (close == null || close <= 0) {
-                    continue;
-                }
-                java.time.LocalDate barDate = readBarDate(bar);
-                if (barDate == null || !barDate.isAfter(asOf)) {
-                    best = close;
+        } catch (Exception e) {
+            log.debug("Historical close unavailable for batch of {} symbols on {} ({})",
+                    symbols.size(), asOf, e.getClass().getSimpleName());
+        }
+    }
+
+    private static Double historicalClose(JsonNode data, String symbol, LocalDate asOf) {
+        JsonNode series = data.get(symbol);
+        if (series == null) {
+            var fields = data.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                if (entry.getKey().endsWith(":" + symbol) || entry.getKey().equalsIgnoreCase(symbol)) {
+                    series = entry.getValue();
                     break;
                 }
             }
-            return best;
-        } catch (Exception e) {
-            log.debug("Historical close unavailable for {} on {}: {}", clean, asOf, e.getMessage());
+        }
+        if (series == null) {
             return null;
         }
+        JsonNode candles = series.isArray() ? series : series.has("candles") ? series.get("candles") : series.get("data");
+        if (candles == null || !candles.isArray()) {
+            return null;
+        }
+        for (int i = candles.size() - 1; i >= 0; i--) {
+            JsonNode bar = candles.get(i);
+            Double close = readClose(bar);
+            if (close != null && close > 0) {
+                LocalDate barDate = readBarDate(bar);
+                if (barDate == null || !barDate.isAfter(asOf)) {
+                    return close;
+                }
+            }
+        }
+        return null;
     }
 
     private static Double readClose(JsonNode bar) {

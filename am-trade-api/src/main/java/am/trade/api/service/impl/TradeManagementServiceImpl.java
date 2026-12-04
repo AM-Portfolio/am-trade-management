@@ -4,6 +4,7 @@ import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
 import am.trade.common.models.TradeSummary;
+import am.trade.common.models.market.MarketDataResponse;
 import am.trade.models.enums.TradeStatus;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -32,8 +33,11 @@ import java.time.Month;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import am.trade.common.logger.AppLogger;
@@ -54,6 +58,10 @@ import java.util.ArrayList;
 public class TradeManagementServiceImpl implements TradeManagementService {
 
     private static final int DECIMAL_SCALE = 4;
+    private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
+
+    private record EquityPrice(TradeDetails trade, String symbol, BigDecimal currentPrice,
+                               Double previousClose, LocalDate importDate, boolean absurdEntry) {}
 
     private static BigDecimal resolveEntryUnitCost(TradeDetails trade, BigDecimal quantity) {
         var entry = trade.getEntryInfo();
@@ -382,8 +390,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
 
         try {
-            Map<String, am.trade.common.models.market.MarketDataResponse> quotes =
-                    marketDataApiClient.getQuotes(symbols);
+            Map<String, MarketDataResponse> quotes = marketDataApiClient.getQuotes(symbols);
             log.info("[enrichWithLivePrices] Live quotes received from API for {} symbols",
                     quotes != null ? quotes.size() : 0);
 
@@ -395,26 +402,17 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             List<TradeDetails> healZeroCost = new ArrayList<>();
-            Map<String, Double> previousCloseCache = new HashMap<>();
-            openTrades.forEach(trade -> {
-                if (mfEnriched.contains(trade)) {
-                    return;
-                }
-                String cleanSymbol = trade.getSymbol() != null ? trade.getSymbol().trim() : null;
-                if (cleanSymbol != null && cleanSymbol.contains(":")) {
-                    cleanSymbol = cleanSymbol.substring(cleanSymbol.lastIndexOf(":") + 1);
-                }
-                am.trade.common.models.market.MarketDataResponse quote =
-                        cleanSymbol != null ? quotes.get(cleanSymbol) : null;
-                if (quote == null && trade.getSymbol() != null) {
-                    quote = quotes.get(trade.getSymbol().trim());
-                }
-                Double price = quote != null ? quote.getLastPrice() : null;
-                // Market-data often returns 0.0 for unknown tickers — treat as miss.
-                if (price == null || price <= 0) {
-                    return;
-                }
-                trade.setCurrentPrice(BigDecimal.valueOf(price));
+            LocalDate previousDate = LocalDate.now(MARKET_ZONE).minusDays(1);
+            List<EquityPrice> equityPrices = openTrades.stream()
+                    .filter(trade -> !mfEnriched.contains(trade))
+                    .map(trade -> resolveEquityPrice(trade, quotes))
+                    .filter(java.util.Objects::nonNull)
+                    .toList();
+            Map<LocalDate, Map<String, Double>> historicalCloses = fetchHistoricalCloses(equityPrices, previousDate);
+            equityPrices.forEach(pricing -> {
+                TradeDetails trade = pricing.trade();
+                String cleanSymbol = pricing.symbol();
+                trade.setCurrentPrice(pricing.currentPrice());
 
                 if (trade.getTradePositionType() == null) {
                     trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
@@ -451,39 +449,14 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 // Detect scale/statement errors (e.g. BSE ₹36.81 vs LTP ₹3665 ≈ 100×).
                 // Do not clear yet — only drop entry when an import-mark fallback exists so
                 // real multi-baggers without a mark keep their cost basis.
-                boolean absurdEntryVsLtp = false;
-                if (rawEntry != null && rawEntry.compareTo(BigDecimal.ZERO) > 0
-                        && currentPrc != null && currentPrc.compareTo(BigDecimal.ZERO) > 0) {
-                    BigDecimal ratio = currentPrc.divide(rawEntry, DECIMAL_SCALE, ROUNDING_MODE);
-                    absurdEntryVsLtp = ratio.compareTo(ABSURD_ENTRY_RATIO_HIGH) > 0
-                            || ratio.compareTo(ABSURD_ENTRY_RATIO_LOW) < 0;
-                    if (absurdEntryVsLtp) {
-                        log.warn(
-                                "Absurd entry {} vs LTP {} for {} (ratio={}) — will clear only if import mark available",
-                                rawEntry, currentPrc, cleanSymbol, ratio);
+                if (pricing.importDate() != null) {
+                    Double histClose = historicalCloses.getOrDefault(pricing.importDate(), Map.of()).get(cleanSymbol);
+                    if (histClose != null && histClose > 0) {
+                        trade.setImportMarkPrice(BigDecimal.valueOf(histClose));
+                        healed = true;
                     }
                 }
-                boolean missingOrAbsurdCost = trade.getEntryInfo() == null
-                        || trade.getEntryInfo().getPrice() == null
-                        || trade.getEntryInfo().getPrice().compareTo(BigDecimal.ZERO) <= 0
-                        || absurdEntryVsLtp;
-                // Durable import-mark backfill from hist close on entry/asOf date (not live LTP).
-                // Also fetch when entry looks absurd so we have a fallback before clearing it.
-                if ((trade.getImportMarkPrice() == null
-                        || trade.getImportMarkPrice().compareTo(BigDecimal.ZERO) <= 0)
-                        && missingOrAbsurdCost) {
-                    LocalDate asOf = trade.getEntryInfo() != null && trade.getEntryInfo().getTimestamp() != null
-                            ? trade.getEntryInfo().getTimestamp().toLocalDate()
-                            : null;
-                    if (asOf != null && cleanSymbol != null) {
-                        Double histClose = marketDataApiClient.getCloseOnOrBefore(cleanSymbol, asOf);
-                        if (histClose != null && histClose > 0) {
-                            trade.setImportMarkPrice(BigDecimal.valueOf(histClose));
-                            healed = true;
-                        }
-                    }
-                }
-                if (absurdEntryVsLtp) {
+                if (pricing.absurdEntry()) {
                     BigDecimal mark = trade.getImportMarkPrice();
                     boolean hasMarkFallback = mark != null && mark.compareTo(BigDecimal.ZERO) > 0;
                     if (hasMarkFallback) {
@@ -510,9 +483,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 // 1D P&L — same formula as Portfolio (LTP − previousClose) × qty.
                 // Live OHLC often omits/collapses previousClose; hist close is Trade's
                 // equivalent of Portfolio's Mongo previousClose fallback.
-                Double previousClose = resolvePreviousCloseForDayPnl(
-                        quote, cleanSymbol, currentPrc, previousCloseCache);
-                if (previousClose != null && previousClose > 0) {
+                Double previousClose = pricing.previousClose();
+                if (!isUsablePrior(previousClose, currentPrc)) {
+                    previousClose = historicalCloses.getOrDefault(previousDate, Map.of()).get(cleanSymbol);
+                }
+                if (isUsablePrior(previousClose, currentPrc)) {
                     BigDecimal prev = BigDecimal.valueOf(previousClose);
                     BigDecimal dayPerUnit = currentPrc.subtract(prev);
                     if (am.trade.models.enums.TradePositionType.SHORT.equals(trade.getTradePositionType())) {
@@ -728,39 +703,58 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         return enriched;
     }
 
-    /**
-     * Prefer quote previousClose; if missing/collapsed, hist close on/before yesterday (IST).
-     * Rejects a prior that equals LTP (same collapsed-after-hours guard as Portfolio).
-     */
-    private Double resolvePreviousCloseForDayPnl(
-            am.trade.common.models.market.MarketDataResponse quote,
-            String cleanSymbol,
-            BigDecimal lastPrice,
-            Map<String, Double> cache) {
-        Double previousClose = quote != null ? quote.resolvePreviousClose() : null;
-        if (isUsablePrior(previousClose, lastPrice)) {
-            return previousClose;
+    private EquityPrice resolveEquityPrice(TradeDetails trade, Map<String, MarketDataResponse> quotes) {
+        String rawSymbol = trade.getSymbol().trim();
+        String symbol = rawSymbol.substring(rawSymbol.lastIndexOf(':') + 1);
+        MarketDataResponse quote = quotes.get(symbol);
+        if (quote == null) {
+            quote = quotes.get(rawSymbol);
         }
-        if (cleanSymbol == null || cleanSymbol.isBlank()) {
+        Double price = quote == null ? null : quote.getLastPrice();
+        if (price == null || !Double.isFinite(price) || price <= 0) {
             return null;
         }
-        if (cache.containsKey(cleanSymbol)) {
-            return cache.get(cleanSymbol);
+        BigDecimal currentPrice = BigDecimal.valueOf(price);
+        var entry = trade.getEntryInfo();
+        BigDecimal entryPrice = entry == null ? null : entry.getPrice();
+        boolean absurdEntry = false;
+        if (entryPrice != null && entryPrice.signum() > 0) {
+            BigDecimal ratio = currentPrice.divide(entryPrice, DECIMAL_SCALE, ROUNDING_MODE);
+            absurdEntry = ratio.compareTo(ABSURD_ENTRY_RATIO_HIGH) > 0
+                    || ratio.compareTo(ABSURD_ENTRY_RATIO_LOW) < 0;
         }
-        LocalDate asOf = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1);
-        Double hist = null;
-        try {
-            hist = marketDataApiClient.getCloseOnOrBefore(cleanSymbol, asOf);
-        } catch (Exception e) {
-            log.warn("Hist previousClose fallback failed for {}: {}", cleanSymbol, e.getMessage());
+        BigDecimal importMark = trade.getImportMarkPrice();
+        LocalDate importDate = null;
+        if (entry != null && entry.getTimestamp() != null
+                && (importMark == null || importMark.signum() <= 0)
+                && (entryPrice == null || entryPrice.signum() <= 0 || absurdEntry)) {
+            importDate = entry.getTimestamp().toLocalDate();
         }
-        Double resolved = isUsablePrior(hist, lastPrice) ? hist : null;
-        cache.put(cleanSymbol, resolved);
-        return resolved;
+        return new EquityPrice(trade, symbol, currentPrice, quote.resolvePreviousClose(), importDate, absurdEntry);
+    }
+
+    private Map<LocalDate, Map<String, Double>> fetchHistoricalCloses(List<EquityPrice> prices, LocalDate previousDate) {
+        Map<LocalDate, Set<String>> symbolsByDate = new LinkedHashMap<>();
+        for (EquityPrice price : prices) {
+            var entry = price.trade().getEntryInfo();
+            if (price.symbol().isBlank() || entry == null || entry.getQuantity() == null || entry.getQuantity() <= 0) {
+                continue;
+            }
+            if (price.importDate() != null) {
+                symbolsByDate.computeIfAbsent(price.importDate(), date -> new LinkedHashSet<>()).add(price.symbol());
+            }
+            if (!isUsablePrior(price.previousClose(), price.currentPrice())) {
+                symbolsByDate.computeIfAbsent(previousDate, date -> new LinkedHashSet<>()).add(price.symbol());
+            }
+        }
+        Map<LocalDate, Map<String, Double>> closes = new HashMap<>();
+        symbolsByDate.forEach((date, symbols) ->
+                closes.put(date, marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date)));
+        return closes;
     }
 
     private static boolean isUsablePrior(Double prior, BigDecimal lastPrice) {
-        if (prior == null || prior <= 0) {
+        if (prior == null || !Double.isFinite(prior) || prior <= 0) {
             return false;
         }
         if (lastPrice == null) {

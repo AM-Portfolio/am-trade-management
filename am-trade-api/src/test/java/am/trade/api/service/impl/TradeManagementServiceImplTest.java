@@ -1,26 +1,38 @@
 package am.trade.api.service.impl;
 
-import am.trade.api.service.impl.TradeManagementServiceImpl;
 import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.market.MarketDataResponse;
+import am.trade.models.enums.TradeStatus;
 import am.trade.services.service.TradeDetailsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 
 @ExtendWith(MockitoExtension.class)
 class TradeManagementServiceImplTest {
@@ -122,6 +134,86 @@ class TradeManagementServiceImplTest {
         assertTrue(result.containsKey("broker"));
         assertFalse(result.containsKey("paper"));
         assertEquals(1, result.get("broker").size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"holdings", "paged", "v2", "filtered", "day", "month", "quarter", "financial-year", "custom", "heatmap"})
+    void holdingsAndCalendarShareBatchesWithoutChangingValuation(String route) {
+        String portfolioId = "test-portfolio";
+        LocalDate early = LocalDate.of(2020, 7, 10);
+        LocalDate later = early.plusDays(1);
+        LocalDate previous = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1);
+        TradeDetails first = openTrade("t1", portfolioId, early, "INFY");
+        TradeDetails second = openTrade("t2", portfolioId, early, "INFY");
+        TradeDetails third = openTrade("t3", portfolioId, later, "INFY");
+        TradeDetails missing = openTrade("t4", portfolioId, early, "TCS");
+        List<TradeDetails> trades = List.of(first, second, third, missing);
+        var page = PageRequest.of(0, 4, Sort.by("tradeId"));
+        if ("holdings".equals(route)) {
+            when(tradeDetailsService.findModelsByUserIdAndPortfolioId("test-user", portfolioId)).thenReturn(trades);
+        } else if ("paged".equals(route) || "v2".equals(route)) {
+            when(tradeDetailsService.findModelsByUserIdAndPortfolioId("test-user", portfolioId, page))
+                    .thenReturn(new PageImpl<>(trades, page, 12));
+        } else if ("filtered".equals(route)) {
+            when(tradeDetailsService.findByFilters(
+                    "test-user", List.of(portfolioId), null, null, null, null, null, page))
+                    .thenReturn(new PageImpl<>(trades, page, 12));
+        } else {
+            when(tradeDetailsService.findByUserIdAndPortfolioIdAndEntryInfoTimestampBetween(
+                    eq("test-user"), eq(portfolioId), any(LocalDateTime.class), any(LocalDateTime.class)))
+                    .thenReturn(trades);
+        }
+        when(marketDataApiClient.getQuotes(List.of("INFY", "TCS"))).thenReturn(Map.of(
+                "INFY", MarketDataResponse.builder().lastPrice(100.0).build(),
+                "TCS", MarketDataResponse.builder().lastPrice(200.0).previousClose(190.0).build()));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("INFY", "TCS"), early))
+                .thenReturn(Map.of("INFY", 80.0));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("INFY"), later)).thenReturn(Map.of("INFY", 85.0));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("INFY"), previous)).thenReturn(Map.of("INFY", 90.0));
+
+        List<TradeDetails> result = switch (route) {
+            case "holdings" -> tradeManagementService.getAllTradesByTradePortfolioId(portfolioId);
+            case "paged" -> {
+                var response = tradeManagementService.getTradeDetailsByPortfolio(portfolioId, page);
+                assertEquals(12, response.getTotalElements());
+                yield response.getContent();
+            }
+            case "v2" -> {
+                var response = tradeManagementService.getTradesBySymbolsPage(portfolioId, List.of(), page);
+                assertEquals(12, response.getTotalElements());
+                yield response.getContent();
+            }
+            case "filtered" -> tradeManagementService.getTradesByFilters(
+                    List.of(portfolioId), null, null, null, null, null, page).getContent();
+            case "day" -> tradeManagementService.getTradeDetailsByDay(early, portfolioId).get(portfolioId);
+            case "month" -> tradeManagementService.getTradeDetailsByMonth(2020, 7, portfolioId).get(portfolioId);
+            case "quarter" -> tradeManagementService.getTradeDetailsByQuarter(2020, 3, portfolioId).get(portfolioId);
+            case "financial-year" -> tradeManagementService.getTradeDetailsByFinancialYear(2021, portfolioId).get(portfolioId);
+            case "heatmap" -> tradeManagementService.getTradesByDateRange(portfolioId, early, later);
+            default -> tradeManagementService.getTradeDetailsByDateRange(early, later, portfolioId).get(portfolioId);
+        };
+
+        assertEquals(trades, result);
+        assertEquals(new BigDecimal("40.0"), first.getMetrics().getProfitLoss());
+        assertEquals(first.getMetrics().getProfitLoss(), second.getMetrics().getProfitLoss());
+        assertEquals(new BigDecimal("30.0"), third.getMetrics().getProfitLoss());
+        assertEquals(new BigDecimal("20.0"), first.getMetrics().getTodayProfitLoss());
+        assertEquals("IMPORT_MARK", first.getMetrics().getUnrealizedBasis());
+        assertNull(missing.getMetrics().getProfitLoss());
+        assertEquals(new BigDecimal("20.0"), missing.getMetrics().getTodayProfitLoss());
+        verify(marketDataApiClient).getQuotes(List.of("INFY", "TCS"));
+        verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY", "TCS"), early);
+        verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), later);
+        verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), previous);
+        verifyNoMoreInteractions(marketDataApiClient);
+    }
+
+    private TradeDetails openTrade(String id, String portfolioId, LocalDate date, String symbol) {
+        TradeDetails trade = createTrade(id, portfolioId, date.atStartOfDay());
+        trade.setSymbol(symbol);
+        trade.setStatus(TradeStatus.OPEN);
+        trade.getEntryInfo().setQuantity(2);
+        return trade;
     }
 
     private TradeDetails createTrade(String id, String portfolioId, LocalDateTime entryTime) {

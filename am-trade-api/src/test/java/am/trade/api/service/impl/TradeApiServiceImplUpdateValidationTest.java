@@ -21,7 +21,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -33,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -89,7 +89,11 @@ class TradeApiServiceImplUpdateValidationTest {
     void updateTrade_validClosed_clearsClientMetricsBeforeSave() {
         TradeDetails original = ownedOpenTrade("t-2");
         when(tradeDetailsService.findModelByTradeId("t-2")).thenReturn(Optional.of(original));
-        when(tradeDetailsService.saveTradeDetails(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(tradeDetailsService.saveTradeDetails(any())).thenAnswer(inv -> {
+            TradeDetails saved = inv.getArgument(0);
+            assertNull(saved.getMetrics());
+            return saved;
+        });
 
         TradeDetails update = ownedOpenTrade("t-2");
         update.setStatus(TradeStatus.WIN);
@@ -104,9 +108,8 @@ class TradeApiServiceImplUpdateValidationTest {
 
         service.updateTrade("t-2", update);
 
-        ArgumentCaptor<TradeDetails> captor = ArgumentCaptor.forClass(TradeDetails.class);
-        verify(tradeDetailsService).saveTradeDetails(captor.capture());
-        assertNull(captor.getValue().getMetrics());
+        // The update and the existing pre-Kafka instrument normalization both persist the trade.
+        verify(tradeDetailsService, times(2)).saveTradeDetails(any());
     }
 
     private static TradeDetails ownedOpenTrade(String tradeId) {
