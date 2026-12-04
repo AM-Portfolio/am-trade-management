@@ -1,0 +1,132 @@
+﻿# Trade Management k6 route coverage
+
+4 December 2026 IST. Dev, 100 virtual users shared across the routes that passed preflight. k6 recorded 1,514 total attempts, including 18 preflights.
+
+## Application routes
+- POST /v1/analytics/trade-replays — Pending a valid synthetic scenario
+- GET /v1/analytics/trade-replays/{replayId} — Pending a valid synthetic scenario
+- GET /v1/analytics/trade-replays/symbol/{symbol} — Pending a valid synthetic scenario
+- GET /v1/analytics/trade-replays/date-range — Pending a valid synthetic scenario
+- GET /v1/analytics/trade-replays/portfolio/{portfolioId} — Load sampled, p95 1.06s
+- GET /v1/analytics/trade-replays/strategy/{strategyId} — Pending a valid synthetic scenario
+- GET /v1/analytics/trade-replays/trade/{tradeId} — Pending a valid synthetic scenario
+- DELETE /v1/analytics/trade-replays/{replayId} — Pending a valid synthetic scenario
+- POST /v1/filters — Pending a valid synthetic scenario
+- PUT /v1/filters/{filterId} — Pending a valid synthetic scenario
+- GET /v1/filters — Pending a valid synthetic scenario
+- GET /v1/filters/{filterId} — Pending a valid synthetic scenario
+- DELETE /v1/filters/{filterId} — Pending a valid synthetic scenario
+- DELETE /v1/filters/bulk — Pending a valid synthetic scenario
+- GET /v1/filters/default — Pending a valid synthetic scenario
+- PUT /v1/filters/{filterId}/default — Pending a valid synthetic scenario
+- POST /v1/filters/save-current — Pending a valid synthetic scenario
+- GET /v1/filters/apply/{filterId} — Pending a valid synthetic scenario
+- POST /v1/journal-templates — Pending a valid synthetic scenario
+- GET /v1/journal-templates/{templateId} — Pending a valid synthetic scenario
+- PUT /v1/journal-templates/{templateId} — Pending a valid synthetic scenario
+- DELETE /v1/journal-templates/{templateId} — Pending a valid synthetic scenario
+- GET /v1/journal-templates — Pending a valid synthetic scenario
+- GET /v1/journal-templates/favorites — Pending a valid synthetic scenario
+- GET /v1/journal-templates/recommended — Pending a valid synthetic scenario
+- GET /v1/journal-templates/my-templates — Pending a valid synthetic scenario
+- POST /v1/journal-templates/{templateId}/favorite — Pending a valid synthetic scenario
+- POST /v1/journal-templates/{templateId}/use — Pending a valid synthetic scenario
+- POST /v1/notebook/items — Pending a valid synthetic scenario
+- GET /v1/notebook/items/{itemId} — Pending a valid synthetic scenario
+- PUT /v1/notebook/items/{itemId} — Pending a valid synthetic scenario
+- DELETE /v1/notebook/items/{itemId} — Pending a valid synthetic scenario
+- GET /v1/notebook/items — Pending a valid synthetic scenario
+- POST /v1/notebook/tags — Pending a valid synthetic scenario
+- GET /v1/notebook/tags — Pending a valid synthetic scenario
+- PUT /v1/notebook/tags/{tagId} — Pending a valid synthetic scenario
+- DELETE /v1/notebook/tags/{tagId} — Pending a valid synthetic scenario
+- POST /v1/portfolios — Pending a valid synthetic scenario
+- PUT /v1/portfolios/{portfolioId} — Pending a valid synthetic scenario
+- DELETE /v1/portfolios/{portfolioId} — Pending a valid synthetic scenario
+- GET /v1/portfolio-summary/by-owner — Pending a valid synthetic scenario
+- GET /v1/portfolio-summary/by-owner/{ownerId} — Pending a valid synthetic scenario
+- GET /v1/portfolio-summary/{portfolioId} — Load sampled, p95 1.45s
+- GET /v1/portfolio-summary/{portfolioId}/asset-allocation — Load sampled, p95 1.2s
+- GET /v1/portfolio-summary/{portfolioId}/performance — Preflight HTTP 500, no load sample
+- GET /v1/portfolio-summary/compare — Pending a valid synthetic scenario
+- POST /v1/portfolio-summary/{portfolioId}/recalculate — Pending a valid synthetic scenario
+- GET /v1/heatmap/yearly — Load sampled, p95 1.41s
+- GET /v1/heatmap/monthly — Load sampled, p95 5.52s
+- GET /v1/heatmap/daily — Load sampled, p95 4.72s
+- POST /v1/heatmap — Pending a valid synthetic scenario
+- POST /v1/comparison — Pending a valid synthetic scenario
+- GET /v1/comparison/portfolios — Pending a valid synthetic scenario
+- GET /v1/comparison/time-periods — Pending a valid synthetic scenario
+- GET /v1/comparison/strategies — Pending a valid synthetic scenario
+- GET /v1/trades/details/portfolio/{portfolioId} — Load sampled, p95 5.5s
+- POST /v1/trades/details — Pending a valid synthetic scenario
+- PUT /v1/trades/details/{tradeId} — Pending a valid synthetic scenario
+- DELETE /v1/trades/details/{tradeId} — Pending a valid synthetic scenario
+- GET /v1/trades/filter — Load sampled, p95 5.36s
+- POST /v1/trades/details/batch — Pending a valid synthetic scenario
+- POST /v1/trades/details/by-ids — Pending a valid synthetic scenario
+- POST /v1/trades/details/filter — Pending a valid synthetic scenario
+- GET /v2/trades/details/portfolio/{portfolioId} — Load sampled, p95 5.59s
+- POST /v1/journal/seed-demo — Pending a valid synthetic scenario
+- POST /v1/journal — Pending a valid synthetic scenario
+- GET /v1/journal/user — Pending a valid synthetic scenario
+- GET /v1/journal/trade/{tradeId} — Pending a valid synthetic scenario
+- GET /v1/journal/date-range — Pending a valid synthetic scenario
+- GET /v1/journal/summary — Pending a valid synthetic scenario
+- GET /v1/journal/mistakes/summary — Pending a valid synthetic scenario
+- GET /v1/journal/lessons — Pending a valid synthetic scenario
+- GET /v1/journal/adherence — Pending a valid synthetic scenario
+- GET /v1/journal/report-card — Pending a valid synthetic scenario
+- GET /v1/journal/export — Pending a valid synthetic scenario
+- POST /v1/journal/from-trades — Pending a valid synthetic scenario
+- POST /v1/journal/import [application/json] — Pending a valid synthetic scenario
+- POST /v1/journal/import [multipart/form-data] — Pending a valid synthetic scenario
+- POST /v1/journal/bulk/archive — Pending a valid synthetic scenario
+- POST /v1/journal/bulk/delete — Pending a valid synthetic scenario
+- POST /v1/journal/bulk/tags — Pending a valid synthetic scenario
+- GET /v1/journal/{entryId} — Pending a valid synthetic scenario
+- PUT /v1/journal/{entryId} — Pending a valid synthetic scenario
+- PUT /v1/journal/{entryId}/pre-plan — Pending a valid synthetic scenario
+- PUT /v1/journal/{entryId}/execution — Pending a valid synthetic scenario
+- PUT /v1/journal/{entryId}/post-review — Pending a valid synthetic scenario
+- POST /v1/journal/{entryId}/link-trade — Pending a valid synthetic scenario
+- GET /v1/journal/{entryId}/attachments — Pending a valid synthetic scenario
+- POST /v1/journal/{entryId}/attachments — Pending a valid synthetic scenario
+- DELETE /v1/journal/{entryId}/attachments — Pending a valid synthetic scenario
+- DELETE /v1/journal/{entryId} — Pending a valid synthetic scenario
+- GET /v1/trades/calendar/day — Load sampled, p95 5.57s
+- GET /v1/trades/calendar/month — Load sampled, p95 5.51s
+- GET /v1/trades/calendar/quarter — Load sampled, p95 4.7s
+- GET /v1/trades/calendar/financial-year — Load sampled, p95 5.33s
+- GET /v1/trades/calendar/custom — Load sampled, p95 5.13s
+- GET /v1/trades/portfolio-details/{portfolioId} — Load sampled, p95 5.22s
+- POST /v1/metrics — Pending a valid synthetic scenario
+- GET /v1/metrics/types — Load sampled, p95 540.87ms
+- GET /v1/metrics/compare — Pending a valid synthetic scenario
+- GET /v1/metrics/trends — Pending a valid synthetic scenario
+- GET /v1/trade-summary/trades — Load sampled, p95 1.12s
+- GET /v1/trade-summary/basic/{id} — Pending a valid synthetic scenario
+- GET /v1/trade-summary/detailed/by-basic/{basicId} — Pending a valid synthetic scenario
+- GET /v1/trade-summary/detailed/{id} — Pending a valid synthetic scenario
+- GET /v1/trade-summary/composite/{id} — Pending a valid synthetic scenario
+- GET /v1/trade-summary/basic/by-owner/{ownerId} — Pending a valid synthetic scenario
+- POST /v1/trade-summary — Pending a valid synthetic scenario
+- DELETE /v1/trade-summary/{id} — Pending a valid synthetic scenario
+- GET /v1/preferences/dashboard — Pending a valid synthetic scenario
+- POST /v1/preferences/dashboard — Pending a valid synthetic scenario
+- POST /v1/preferences/dashboard/reset — Pending a valid synthetic scenario
+
+## Framework routes
+- GET /actuator/health — pending an approved runtime or gateway path
+- GET /actuator/health/{component} — pending an approved runtime or gateway path
+- GET /actuator/info — pending an approved runtime or gateway path
+- GET /actuator/metrics — pending an approved runtime or gateway path
+- GET /actuator/metrics/{requiredMetricName} — pending an approved runtime or gateway path
+- GET /actuator/prometheus — pending an approved runtime or gateway path
+- GET /v3/api-docs — pending an approved runtime or gateway path
+- GET /v3/api-docs.yaml — pending an approved runtime or gateway path
+- GET /v3/api-docs/swagger-config — pending an approved runtime or gateway path
+- GET /swagger-ui.html — pending an approved runtime or gateway path
+- GET /swagger-ui/{asset} — pending an approved runtime or gateway path
+
+Live gateway OpenAPI returned HTTP 500 independently of this run. State-changing routes need isolated fixture IDs, setup and cleanup. Owner-wide routes need a synthetic-only owner. Replay, journal, filters, notebook, comparison, and summary variants need valid service-specific fixture IDs and payloads.

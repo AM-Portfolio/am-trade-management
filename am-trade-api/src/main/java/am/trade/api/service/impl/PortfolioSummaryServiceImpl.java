@@ -6,6 +6,7 @@ import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.AssetAllocation;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.TradeMetrics;
 import am.trade.common.util.CdslAggregatorBooks;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -131,7 +132,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         List<TradeDetails> relevantTrades = trades.stream()
             .filter(trade -> {
                 LocalDate tradeDate = trade.getTradeDate();
-                return !tradeDate.isBefore(startDate) && !tradeDate.isAfter(endDate);
+                return tradeDate != null && !tradeDate.isBefore(startDate) && !tradeDate.isAfter(endDate);
             })
             .collect(Collectors.toList());
         
@@ -145,9 +146,13 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         
         while (!currentDate.isAfter(endDate)) {
             // Add current day's profit/loss to cumulative performance
-            List<TradeDetails> dailyTrades = tradesByDate.getOrDefault(currentDate, new ArrayList<>());
+            List<TradeDetails> dailyTrades = tradesByDate.getOrDefault(currentDate, List.of());
             Double dailyProfitLoss = dailyTrades.stream()
-                .mapToDouble(trade -> trade.getMetrics().getProfitLoss().doubleValue())
+                .map(TradeDetails::getMetrics)
+                .filter(Objects::nonNull)
+                .map(TradeMetrics::getProfitLoss)
+                .filter(Objects::nonNull)
+                .mapToDouble(BigDecimal::doubleValue)
                 .sum();
             
             cumulativePerformance += dailyProfitLoss;

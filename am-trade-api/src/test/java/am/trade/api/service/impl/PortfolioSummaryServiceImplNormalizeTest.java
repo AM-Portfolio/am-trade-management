@@ -6,6 +6,7 @@ import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.TradeMetrics;
 import am.trade.models.enums.AssetClass;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -17,8 +18,10 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -57,6 +60,32 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .thenReturn(personalDemoId);
         lenient().when(portfolioService.savePortfolio(any()))
                 .thenAnswer(inv -> inv.getArgument(0));
+    }
+
+    @Test
+    void portfolioPerformanceCarriesForwardDaysWithoutProfitLoss() {
+        LocalDate first = LocalDate.of(2026, 12, 1);
+        LocalDate second = first.plusDays(1);
+        LocalDate third = second.plusDays(1);
+        List<String> ids = List.of("gain", "open", "incomplete", "loss", "undated");
+        when(portfolioService.findByPortfolioId("fixture")).thenReturn(Optional.of(
+                PortfolioModel.builder().portfolioId("fixture").tradeIds(ids).build()));
+        when(tradeDetailsService.findModelsByTradeIds(ids)).thenReturn(List.of(
+                performanceTrade(first, TradeMetrics.builder().profitLoss(new BigDecimal("120.50")).build()),
+                performanceTrade(first, null),
+                performanceTrade(second, TradeMetrics.builder().build()),
+                performanceTrade(third, TradeMetrics.builder().profitLoss(new BigDecimal("-20.50")).build()),
+                TradeDetails.builder().metrics(TradeMetrics.builder().profitLoss(BigDecimal.TEN).build()).build()));
+
+        assertEquals(Map.of(first, 120.5, second, 120.5, third, 100.0),
+                service.getPortfolioPerformance("fixture", first, third));
+    }
+
+    private static TradeDetails performanceTrade(LocalDate date, TradeMetrics metrics) {
+        return TradeDetails.builder()
+                .entryInfo(EntryExitInfo.builder().timestamp(date.atStartOfDay()).build())
+                .metrics(metrics)
+                .build();
     }
 
     @Test

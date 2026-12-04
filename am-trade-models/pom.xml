@@ -44,8 +44,9 @@
 
         <dependency>
             <groupId>io.swagger.core.v3</groupId>
-            <artifactId>swagger-annotations</artifactId>
-            <version>2.2.15</version>
+            <artifactId>swagger-annotations-jakarta</artifactId>
+            <!-- Match the Swagger Core version used by Springdoc 2.8.4. -->
+            <version>2.2.28</version>
         </dependency>
     </dependencies>
     

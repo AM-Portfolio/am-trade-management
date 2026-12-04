@@ -50,6 +50,9 @@ public class MarketDataApiClient {
     @Value("${am.trade.market-data.l1-cache.enabled:true}")
     private boolean isL1CacheEnabled;
 
+    @Value("${am.trade.market-data.quotes.force-refresh:false}")
+    private boolean forceQuoteRefresh;
+
     private final com.github.benmanes.caffeine.cache.LoadingCache<String, Double> localCache;
 
     private volatile String cachedServiceToken;
@@ -201,7 +204,7 @@ public class MarketDataApiClient {
         OhlcDataRequest request = OhlcDataRequest.builder()
                 .symbols(symbolsParam)
                 .timeFrame("1D")
-                .refresh(true)
+                .refresh(forceQuoteRefresh)
                 .indexSymbol(false)
                 .build();
 

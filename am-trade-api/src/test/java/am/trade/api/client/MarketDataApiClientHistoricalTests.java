@@ -6,6 +6,7 @@ import org.springframework.boot.test.web.client.MockServerRestTemplateCustomizer
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -20,6 +21,32 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class MarketDataApiClientHistoricalTests {
+    @Test
+    void usesMarketDataCacheByDefaultAndKeepsTheProviderRefreshOverride() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "");
+        var server = customizer.getServer();
+        String quote = """
+                {"data":{"NSE:TCS":{"lastPrice":110.0,"previousClose":100.0}}}
+                """;
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(jsonPath("$.refresh").value(false))
+                .andRespond(withSuccess(quote, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(jsonPath("$.refresh").value(true))
+                .andRespond(withSuccess(quote, MediaType.APPLICATION_JSON));
+
+        var cachedQuote = client.getQuotes(List.of("TCS")).get("TCS");
+        assertEquals(110.0, cachedQuote.getLastPrice());
+        assertEquals(100.0, cachedQuote.getPreviousClose());
+        ReflectionTestUtils.setField(client, "forceQuoteRefresh", true);
+        assertEquals(cachedQuote, client.getQuotes(List.of("TCS")).get("TCS"));
+        server.verify();
+    }
+
     @Test
     void limitsBatchSizeAndKeepsSuccessfulSymbolsWhenAnotherChunkFails() {
         var config = new MarketDataApiConfig();
