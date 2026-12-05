@@ -35,7 +35,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "");
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
         var server = customizer.getServer();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -87,7 +87,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "");
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
         var server = customizer.getServer();
         String quote = """
                 {"data":{"NSE:TCS":{"lastPrice":110.0,"previousClose":100.0}}}
@@ -112,7 +112,7 @@ class MarketDataApiClientHistoricalTests {
         var config = new MarketDataApiConfig();
         config.setBaseUrl("http://market-data.test");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "");
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
         var server = customizer.getServer();
         String path = "/v1/market-data/historical-data";
         List<String> symbols = IntStream.rangeClosed(1, 21).mapToObj(i -> "SYMBOL" + i).toList();
@@ -135,6 +135,49 @@ class MarketDataApiClientHistoricalTests {
 
         assertEquals(Map.of("SYMBOL1", 12.0, "SYMBOL2", 20.0),
                 client.getClosesOnOrBefore(symbols, LocalDate.of(2026, 4, 13)));
+        server.verify();
+    }
+
+    @Test
+    void cachesIsinQueryAndPastHistoricalLookupsWhenL1CacheEnabled() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
+        var server = customizer.getServer();
+
+        server.expect(requestTo("/v1/securities/batch-search"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.searchFields[0]").value("ISIN"))
+                .andRespond(withSuccess("""
+                        {"data":{"results":[{"query":"INE002A01018","matches":[{"ticker":"RELIANCE","companyName":"Reliance Industries"}]}]}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/securities/batch-search"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.searchFields[0]").value("SYMBOL"))
+                .andRespond(withSuccess("""
+                        {"data":{"results":[{"query":"RELIANCE","matches":[{"ticker":"RELIANCE","companyName":"Reliance Industries"}]}]}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/historical-data"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"RELIANCE":{"candles":[["2026-04-13",1,1,1,2800]]}}}
+                        """, MediaType.APPLICATION_JSON));
+
+        var isinFirst = client.resolveTickersByIsins(List.of("INE002A01018"));
+        var isinSecond = client.resolveTickersByIsins(List.of("INE002A01018"));
+        assertEquals("RELIANCE", isinFirst.get("INE002A01018").get("symbol"));
+        assertEquals(isinFirst, isinSecond);
+
+        var queryFirst = client.resolveTickersByQueries(List.of("RELIANCE"), List.of("SYMBOL", "COMPANY_NAME"));
+        var querySecond = client.resolveTickersByQueries(List.of("RELIANCE"), List.of("SYMBOL", "COMPANY_NAME"));
+        assertEquals("RELIANCE", queryFirst.get("RELIANCE").get("symbol"));
+        assertEquals(queryFirst, querySecond);
+
+        LocalDate past = LocalDate.of(2026, 4, 13);
+        assertEquals(Map.of("RELIANCE", 2800.0), client.getClosesOnOrBefore(List.of("RELIANCE"), past));
+        assertEquals(Map.of("RELIANCE", 2800.0), client.getClosesOnOrBefore(List.of("RELIANCE"), past));
         server.verify();
     }
 }

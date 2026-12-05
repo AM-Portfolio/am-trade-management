@@ -46,6 +46,7 @@ public class MarketDataApiClient {
     private static final long SERVICE_TOKEN_TTL_MS = TimeUnit.HOURS.toMillis(1);
     private static final long SERVICE_TOKEN_REFRESH_SKEW_MS = TimeUnit.MINUTES.toMillis(1);
     private static final int HISTORICAL_SYMBOL_BATCH_SIZE = 20;
+    private static final java.time.ZoneId MARKET_ZONE = java.time.ZoneId.of("Asia/Kolkata");
 
     private final MarketDataApiConfig config;
     private final RestTemplate restTemplate;
@@ -54,10 +55,18 @@ public class MarketDataApiClient {
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<HistoricalRequest, CompletableFuture<Map<String, Double>>> historicalRequests =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<IsinBatchRequest, CompletableFuture<Map<String, Map<String, String>>>> isinRequests =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<QueryBatchRequest, CompletableFuture<Map<String, Map<String, String>>>> queryRequests =
+            new ConcurrentHashMap<>();
 
-    // The forwarded authorization can affect the downstream result.
-    private record QuoteRequest(String authorization, List<String> symbols, boolean refresh) {}
+    // Live equity quotes are shared market data, so identity is deliberately not part of the cache key.
+    private record QuoteRequest(List<String> symbols, boolean refresh) {}
     private record HistoricalRequest(String authorization, List<String> symbols, LocalDate asOf) {}
+    private record HistoricalCloseKey(String symbol, LocalDate asOf) {}
+    private record IsinBatchRequest(String authorization, List<String> isins) {}
+    private record QueryBatchRequest(String authorization, List<String> queries, List<String> searchFields) {}
+    private record QueryCacheKey(List<String> searchFields, String query) {}
 
     @Value("${am.trade.market-data.l1-cache.enabled:true}")
     private boolean isL1CacheEnabled;
@@ -66,6 +75,22 @@ public class MarketDataApiClient {
     private boolean forceQuoteRefresh;
 
     private final com.github.benmanes.caffeine.cache.LoadingCache<String, Double> localCache;
+    private final com.github.benmanes.caffeine.cache.Cache<String, MarketDataResponse> quoteCache;
+    private final com.github.benmanes.caffeine.cache.Cache<HistoricalCloseKey, Double> historicalCloseCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .expireAfterWrite(30, TimeUnit.MINUTES)
+                    .maximumSize(20_000)
+                    .build();
+    private final com.github.benmanes.caffeine.cache.Cache<String, Map<String, String>> isinResolutionCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .expireAfterWrite(15, TimeUnit.MINUTES)
+                    .maximumSize(10_000)
+                    .build();
+    private final com.github.benmanes.caffeine.cache.Cache<QueryCacheKey, Map<String, String>> queryResolutionCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .expireAfterWrite(15, TimeUnit.MINUTES)
+                    .maximumSize(10_000)
+                    .build();
 
     private volatile String cachedServiceToken;
     private volatile long serviceTokenExpiresAtMs;
@@ -74,9 +99,14 @@ public class MarketDataApiClient {
             MarketDataApiConfig config,
             RestTemplateBuilder restTemplateBuilder,
             @Value("${app.jwt.secret:}")
-            String jwtSecret) {
+            String jwtSecret,
+            @Value("${am.trade.market-data.quotes.cache-ttl-seconds:20}") long quoteCacheTtlSeconds) {
         this.config = config;
         this.jwtSecret = jwtSecret != null ? jwtSecret : "";
+        this.quoteCache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                .expireAfterWrite(Math.max(1, quoteCacheTtlSeconds), TimeUnit.SECONDS)
+                .maximumSize(10_000)
+                .build();
         this.restTemplate = restTemplateBuilder
                 .rootUri(config.getBaseUrl())
                 .setConnectTimeout(java.time.Duration.ofSeconds(3))
@@ -171,7 +201,7 @@ public class MarketDataApiClient {
 
     /**
      * Live quotes with lastPrice + previousClose for 1D P&L enrichment.
-     * Bypasses the lastPrice-only L1 cache so previousClose is not dropped.
+     * Uses a short-lived L1 cache containing the complete quote, including previousClose.
      */
     public Map<String, MarketDataResponse> getQuotes(List<String> symbols) {
         if (symbols == null || symbols.isEmpty()) {
@@ -192,16 +222,34 @@ public class MarketDataApiClient {
         if (cleanSymbols.isEmpty()) {
             return new HashMap<>();
         }
-        var request = new QuoteRequest(resolveAuthToken(), List.copyOf(cleanSymbols), forceQuoteRefresh);
-        var shared = shareInFlight(quoteRequests, request, () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
         Map<String, MarketDataResponse> result = new HashMap<>();
-        shared.forEach((symbol, quote) -> {
-            var ohlc = quote.getOhlc();
-            result.put(symbol, new MarketDataResponse(quote.getLastPrice(), quote.getPreviousClose(), quote.getChange(),
-                    ohlc == null ? null : new MarketDataResponse.Ohlc(
-                            ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose())));
-        });
+        List<String> missing = new java.util.ArrayList<>();
+        for (String symbol : cleanSymbols) {
+            MarketDataResponse cached = forceQuoteRefresh || !isL1CacheEnabled ? null : quoteCache.getIfPresent(symbol);
+            if (cached == null) missing.add(symbol);
+            else result.put(symbol, copyQuote(cached));
+        }
+        if (!missing.isEmpty()) {
+            List<String> stableSymbols = missing.stream().distinct().sorted().toList();
+            var request = new QuoteRequest(stableSymbols, forceQuoteRefresh);
+            var shared = shareInFlight(quoteRequests, request,
+                    () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
+            shared.forEach((symbol, quote) -> {
+                if (quote == null) return;
+                MarketDataResponse copy = copyQuote(quote);
+                result.put(symbol, copy);
+                if (isL1CacheEnabled && !forceQuoteRefresh && quote.getLastPrice() != null) {
+                    quoteCache.put(symbol, copyQuote(copy));
+                }
+            });
+        }
         return result;
+    }
+
+    private static MarketDataResponse copyQuote(MarketDataResponse quote) {
+        var ohlc = quote.getOhlc();
+        return new MarketDataResponse(quote.getLastPrice(), quote.getPreviousClose(), quote.getChange(),
+                ohlc == null ? null : new MarketDataResponse.Ohlc(ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose()));
     }
 
     private Map<String, Double> fetchFromApi(Iterable<? extends String> missingSymbols) {
@@ -291,18 +339,38 @@ public class MarketDataApiClient {
     /** Fetch distinct equity symbols for one date, preserving the single-symbol lookback window. */
     public Map<String, Double> getClosesOnOrBefore(List<String> symbols, LocalDate asOf) {
         Map<String, Double> closes = new HashMap<>();
-        if (asOf == null || symbols.isEmpty()) {
+        if (asOf == null || symbols == null || symbols.isEmpty()) {
             return closes;
         }
+        boolean cachePastDate = isL1CacheEnabled && asOf.isBefore(LocalDate.now(MARKET_ZONE));
+        List<String> missing = new java.util.ArrayList<>(symbols.size());
+        if (cachePastDate) {
+            for (String symbol : symbols) {
+                Double cached = historicalCloseCache.getIfPresent(new HistoricalCloseKey(symbol, asOf));
+                if (cached != null) {
+                    closes.put(symbol, cached);
+                } else {
+                    missing.add(symbol);
+                }
+            }
+        } else {
+            missing.addAll(symbols);
+        }
         // Keep existing chunk boundaries and allow each caller to mutate its result.
-        for (int start = 0; start < symbols.size(); start += HISTORICAL_SYMBOL_BATCH_SIZE) {
-            List<String> batch = List.copyOf(symbols.subList(start, Math.min(start + HISTORICAL_SYMBOL_BATCH_SIZE, symbols.size())));
+        for (int start = 0; start < missing.size(); start += HISTORICAL_SYMBOL_BATCH_SIZE) {
+            List<String> batch = List.copyOf(missing.subList(start, Math.min(start + HISTORICAL_SYMBOL_BATCH_SIZE, missing.size())));
             var request = new HistoricalRequest(resolveAuthToken(), batch, asOf);
-            closes.putAll(shareInFlight(historicalRequests, request, () -> {
+            Map<String, Double> fetched = shareInFlight(historicalRequests, request, () -> {
                 Map<String, Double> batchCloses = new HashMap<>();
                 fetchHistoricalCloses(batch, asOf, batchCloses);
                 return batchCloses;
-            }));
+            });
+            fetched.forEach((sym, close) -> {
+                closes.put(sym, close);
+                if (cachePastDate && close != null && close > 0) {
+                    historicalCloseCache.put(new HistoricalCloseKey(sym, asOf), close);
+                }
+            });
         }
         return closes;
     }
@@ -438,7 +506,48 @@ public class MarketDataApiClient {
         if (isins == null || isins.isEmpty()) {
             return new HashMap<>();
         }
-        
+        List<String> cleanIsins = isins.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(s -> s.trim().toUpperCase())
+                .distinct()
+                .toList();
+        if (cleanIsins.isEmpty()) {
+            return new HashMap<>();
+        }
+
+        Map<String, Map<String, String>> result = new HashMap<>();
+        List<String> missing = new java.util.ArrayList<>(cleanIsins.size());
+        if (isL1CacheEnabled) {
+            for (String isin : cleanIsins) {
+                Map<String, String> cached = isinResolutionCache.getIfPresent(isin);
+                if (cached != null) {
+                    result.put(isin, new HashMap<>(cached));
+                } else {
+                    missing.add(isin);
+                }
+            }
+        } else {
+            missing.addAll(cleanIsins);
+        }
+        if (missing.isEmpty()) {
+            return result;
+        }
+
+        var request = new IsinBatchRequest(resolveAuthToken(), List.copyOf(missing));
+        Map<String, Map<String, String>> fetched = shareInFlight(
+                isinRequests, request, () -> fetchTickersByIsinsFromApi(request.isins()));
+        fetched.forEach((isin, info) -> {
+            if (info != null && !info.isEmpty()) {
+                if (isL1CacheEnabled) {
+                    isinResolutionCache.put(isin, Map.copyOf(info));
+                }
+                result.put(isin, new HashMap<>(info));
+            }
+        });
+        return result;
+    }
+
+    private Map<String, Map<String, String>> fetchTickersByIsinsFromApi(List<String> isins) {
         String url = "/v1/securities/batch-search";
         log.debug("Resolving {} ISINs via API", isins.size());
         
@@ -521,18 +630,60 @@ public class MarketDataApiClient {
         if (queries == null || queries.isEmpty()) {
             return new HashMap<>();
         }
+        List<String> normalizedFields = (searchFields != null && !searchFields.isEmpty()
+                ? searchFields
+                : java.util.Arrays.asList("SYMBOL", "COMPANY_NAME"))
+                .stream()
+                .map(f -> "NAME".equalsIgnoreCase(f) ? "COMPANY_NAME" : f)
+                .toList();
+        List<String> cleanQueries = queries.stream()
+                .filter(q -> q != null && !q.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        if (cleanQueries.isEmpty()) {
+            return new HashMap<>();
+        }
+
+        Map<String, Map<String, String>> result = new HashMap<>();
+        List<String> missing = new java.util.ArrayList<>(cleanQueries.size());
+        if (isL1CacheEnabled) {
+            for (String q : cleanQueries) {
+                Map<String, String> cached = queryResolutionCache.getIfPresent(
+                        new QueryCacheKey(normalizedFields, q.toUpperCase()));
+                if (cached != null) {
+                    result.put(q.toUpperCase(), new HashMap<>(cached));
+                } else {
+                    missing.add(q);
+                }
+            }
+        } else {
+            missing.addAll(cleanQueries);
+        }
+        if (missing.isEmpty()) {
+            return result;
+        }
+
+        var request = new QueryBatchRequest(resolveAuthToken(), List.copyOf(missing), normalizedFields);
+        Map<String, Map<String, String>> fetched = shareInFlight(
+                queryRequests, request, () -> fetchTickersByQueriesFromApi(request.queries(), request.searchFields()));
+        fetched.forEach((key, info) -> {
+            if (info != null && !info.isEmpty()) {
+                if (isL1CacheEnabled) {
+                    queryResolutionCache.put(new QueryCacheKey(normalizedFields, key), Map.copyOf(info));
+                }
+                result.put(key, new HashMap<>(info));
+            }
+        });
+        return result;
+    }
+
+    private Map<String, Map<String, String>> fetchTickersByQueriesFromApi(List<String> queries, List<String> fields) {
         String url = "/v1/securities/batch-search";
         try {
             Map<String, Object> requestPayload = new HashMap<>();
             requestPayload.put("queries", queries);
             requestPayload.put("limit", 1);
-            List<String> fields = searchFields != null && !searchFields.isEmpty()
-                    ? searchFields
-                    : java.util.Arrays.asList("SYMBOL", "COMPANY_NAME");
-            // Normalize legacy "NAME" used by older callers.
-            fields = fields.stream()
-                    .map(f -> "NAME".equalsIgnoreCase(f) ? "COMPANY_NAME" : f)
-                    .collect(java.util.stream.Collectors.toList());
             requestPayload.put("searchFields", fields);
             // Require a meaningful match so weak NAME hits do not overwrite symbols.
             requestPayload.put("minMatchScore", 0.6);

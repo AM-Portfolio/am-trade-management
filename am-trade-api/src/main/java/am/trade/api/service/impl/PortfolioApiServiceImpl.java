@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.UUID;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,6 +31,11 @@ import org.springframework.http.HttpStatus;
 @RequiredArgsConstructor
 @Slf4j
 public class PortfolioApiServiceImpl implements PortfolioApiService {
+
+    private static final ThreadPoolExecutor REMOTE_DELETE_EXECUTOR = new ThreadPoolExecutor(
+            2, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(200),
+            r -> { Thread t = new Thread(r, "portfolio-remote-delete"); t.setDaemon(true); return t; },
+            new ThreadPoolExecutor.AbortPolicy());
 
     private final PortfolioPersistenceService portfolioPersistenceService;
     private final TradeApiService tradeApiService;
@@ -188,10 +195,15 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
         // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts
         // when Kafka fan-out is slow/missed. 404 is treated as success by the client.
         try {
-            timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
-        } catch (Exception e) {
-            log.warn("am-portfolio sync-delete after local trade delete failed portfolioId={}: {}",
-                    portfolioId, e.getMessage());
+            REMOTE_DELETE_EXECUTOR.execute(() -> {
+                try {
+                    timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
+                } catch (Exception e) {
+                    log.warn("am-portfolio async delete sync failed portfolioId={}: {}", portfolioId, e.getMessage());
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            log.warn("Remote portfolio delete queue full; Kafka sync remains available portfolioId={}", portfolioId);
         }
     }
 

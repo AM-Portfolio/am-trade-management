@@ -27,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -66,7 +67,7 @@ class PortfolioApiServiceImplDeleteTest {
 
         service.deletePortfolio(portfolioId, true);
 
-        verify(amPortfolioDeleteClient).deleteBrokerPortfolio(portfolioId, "owner-1");
+        verify(amPortfolioDeleteClient, timeout(5000)).deleteBrokerPortfolio(portfolioId, "owner-1");
         verify(tradeApiService).publishBulkPortfolioSyncEvent(
                 eq(portfolioId), eq(portfolioId), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
         verify(portfolioPersistenceService, never()).deleteByPortfolioId(anyString());
@@ -108,7 +109,7 @@ class PortfolioApiServiceImplDeleteTest {
         verify(tradeApiService).publishBulkPortfolioSyncEvent(
                 portfolioId, "Upstox", "owner-1", trades, "DELETE_PORTFOLIO");
         verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
-        verify(amPortfolioDeleteClient).deleteBrokerPortfolio(portfolioId, "owner-1");
+        verify(amPortfolioDeleteClient, timeout(5000)).deleteBrokerPortfolio(portfolioId, "owner-1");
     }
 
     @Test
