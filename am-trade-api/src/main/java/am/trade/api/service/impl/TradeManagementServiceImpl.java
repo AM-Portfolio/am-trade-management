@@ -226,12 +226,13 @@ public class TradeManagementServiceImpl implements TradeManagementService {
      * Holdings queries filter by userId+portfolioId, so those rows look missing.
      * Only heal when the authenticated user owns the portfolio.
      */
-    private void healOrphanedImportedTrades(String portfolioId, String userId) {
+    private boolean healOrphanedImportedTrades(String portfolioId, String userId) {
         Optional<PortfolioEntity> portfolio = portfolioRepository.findByPortfolioId(portfolioId);
         if (portfolio.isEmpty() || !userId.equals(portfolio.get().getOwnerId())) {
-            return;
+            return false;
         }
         tradeDetailsService.backfillMissingUserId(portfolioId, userId);
+        return true;
     }
 
     @Override
@@ -302,6 +303,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         Page<TradeDetails> page;
         if (cleanSymbols.isEmpty()) {
             page = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId, effectivePageable);
+            if (effectivePageable.getPageNumber() == 0 && page.getTotalElements() == 0
+                    && healOrphanedImportedTrades(portfolioId, userId)) {
+                page = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId, effectivePageable);
+            }
         } else {
             page = tradeDetailsService.findModelsByUserIdAndPortfolioIdAndSymbolInIgnoreCase(userId, portfolioId, cleanSymbols, effectivePageable);
         }

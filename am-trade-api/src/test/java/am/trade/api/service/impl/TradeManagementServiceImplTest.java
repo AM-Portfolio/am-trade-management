@@ -14,6 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
@@ -73,6 +74,23 @@ class TradeManagementServiceImplTest {
     @org.junit.jupiter.api.AfterEach
     void tearDown() {
         com.am.security.context.UserContext.clear();
+    }
+
+    @Test
+    void firstV2PageRecoversLegacyImportsForThePortfolioOwner() {
+        String portfolioId = "legacy-import";
+        PageRequest page = PageRequest.of(0, 100, Sort.by(
+                Sort.Order.desc("entryInfo.timestamp"), Sort.Order.asc("tradeId")));
+        TradeDetails imported = createTrade("imported", portfolioId, LocalDateTime.of(2026, 12, 1, 9, 0));
+        imported.setStatus(TradeStatus.WIN);
+        when(tradeDetailsService.findModelsByUserIdAndPortfolioId("test-user", portfolioId, page))
+                .thenReturn(Page.empty(page), new PageImpl<>(List.of(imported), page, 1));
+        when(portfolioRepository.findByPortfolioId(portfolioId)).thenReturn(Optional.of(
+                PortfolioEntity.builder().portfolioId(portfolioId).ownerId("test-user").build()));
+
+        assertEquals(List.of(imported), tradeManagementService
+                .getTradesBySymbolsPage(portfolioId, List.of(), PageRequest.of(0, 100)).getContent());
+        verify(tradeDetailsService).backfillMissingUserId(portfolioId, "test-user");
     }
 
     @Test
