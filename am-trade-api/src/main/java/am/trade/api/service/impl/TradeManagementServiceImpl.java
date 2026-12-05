@@ -49,6 +49,11 @@ import am.trade.persistence.entity.TradeDetailsEntity;
 import am.trade.persistence.mapper.TradeDetailsMapper;
 import java.util.Optional;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Implementation of TradeManagementService that provides calendar-based trade
@@ -61,6 +66,15 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     private static final int DECIMAL_SCALE = 4;
     private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final int HISTORICAL_CLOSE_CONCURRENCY = 6;
+    private static final AtomicInteger HIST_THREAD_SEQ = new AtomicInteger(1);
+    private static final ExecutorService HISTORICAL_CLOSE_EXECUTOR = Executors.newFixedThreadPool(
+            HISTORICAL_CLOSE_CONCURRENCY,
+            r -> {
+                Thread t = new Thread(r, "trade-hist-close-" + HIST_THREAD_SEQ.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            });
 
     private record EquityPrice(TradeDetails trade, String symbol, BigDecimal currentPrice,
                                Double previousClose, LocalDate importDate, boolean absurdEntry) {}
@@ -601,6 +615,36 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             return List.of();
         }
 
+        Map<String, String> mfQueriesByIsin = new LinkedHashMap<>();
+        for (TradeDetails trade : mfTrades) {
+            String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
+            String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(trade.getSymbol(), isin);
+            if (key == null && SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
+                key = isin.trim().toUpperCase();
+            }
+            if (key == null) {
+                continue;
+            }
+            String brokerDesc = SchemeMfInstrumentClassifier.usableSchemeMfBrokerDescription(
+                    trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null,
+                    key);
+            if (brokerDesc != null || !mfQueriesByIsin.containsKey(key)) {
+                mfQueriesByIsin.putIfAbsent(key, brokerDesc);
+                if (brokerDesc != null && mfQueriesByIsin.get(key) == null) {
+                    mfQueriesByIsin.put(key, brokerDesc);
+                }
+            }
+        }
+        Map<String, MutualFundNavMark> marksByIsin = Map.of();
+        if (!mfQueriesByIsin.isEmpty()) {
+            try {
+                Map<String, MutualFundNavMark> resolved = mutualFundNavClient.resolveMarks(mfQueriesByIsin);
+                marksByIsin = resolved != null ? resolved : Map.of();
+            } catch (Exception e) {
+                log.warn("MF catalog batch resolve failed count={}: {}", mfQueriesByIsin.size(), e.getMessage());
+            }
+        }
+
         List<TradeDetails> enriched = new ArrayList<>();
         List<TradeDetails> toPersist = new ArrayList<>();
         for (TradeDetails trade : mfTrades) {
@@ -615,13 +659,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             String brokerDesc = SchemeMfInstrumentClassifier.usableSchemeMfBrokerDescription(
                     trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null,
                     key);
-            MutualFundNavMark mark;
-            try {
-                mark = mutualFundNavClient.resolveMark(key, brokerDesc);
-            } catch (Exception e) {
-                log.warn("MF catalog resolve failed isin={}: {}", key, e.getMessage());
-                mark = null;
-            }
+            MutualFundNavMark mark = marksByIsin.get(key);
 
             boolean changed = false;
             InstrumentInfo info = trade.getInstrumentInfo();
@@ -776,9 +814,35 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 symbolsByDate.computeIfAbsent(previousDate, date -> new LinkedHashSet<>()).add(price.symbol());
             }
         }
-        Map<LocalDate, Map<String, Double>> closes = new HashMap<>();
-        symbolsByDate.forEach((date, symbols) ->
-                closes.put(date, marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date)));
+        if (symbolsByDate.isEmpty()) {
+            return Map.of();
+        }
+        if (symbolsByDate.size() == 1) {
+            Map<LocalDate, Map<String, Double>> closes = new HashMap<>();
+            symbolsByDate.forEach((date, symbols) ->
+                    closes.put(date, marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date)));
+            return closes;
+        }
+        // Preserve caller JWT on worker threads so MarketDataApiClient forwards user auth.
+        String authToken = com.am.security.context.UserContext.getToken();
+        Map<LocalDate, Map<String, Double>> closes = new ConcurrentHashMap<>();
+        List<CompletableFuture<Void>> futures = new ArrayList<>(symbolsByDate.size());
+        symbolsByDate.forEach((date, symbols) -> futures.add(CompletableFuture.runAsync(() -> {
+            if (authToken != null && !authToken.isBlank()) {
+                com.am.security.context.UserContext.setToken(authToken);
+            }
+            try {
+                Map<String, Double> bySymbol = marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date);
+                if (bySymbol != null) {
+                    closes.put(date, bySymbol);
+                }
+            } finally {
+                if (authToken != null && !authToken.isBlank()) {
+                    com.am.security.context.UserContext.clear();
+                }
+            }
+        }, HISTORICAL_CLOSE_EXECUTOR)));
+        futures.forEach(CompletableFuture::join);
         return closes;
     }
 

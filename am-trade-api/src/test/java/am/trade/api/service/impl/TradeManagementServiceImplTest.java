@@ -256,6 +256,47 @@ class TradeManagementServiceImplTest {
         verifyNoMoreInteractions(marketDataApiClient);
     }
 
+    @Test
+    void getAllTradesByTradePortfolioId_schemeMfTrades_usesSingleBatchResolveMarks() {
+        String portfolioId = "mf-portfolio";
+        TradeDetails mf1 = createTrade("t-mf-1", portfolioId, LocalDateTime.of(2026, 1, 10, 10, 0));
+        mf1.setSymbol("INF247L01999");
+        mf1.setStatus(TradeStatus.OPEN);
+        mf1.getEntryInfo().setQuantity(10);
+        mf1.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("INF247L01999")
+                .isin("INF247L01999")
+                .description("Motilal Oswal Midcap Fund")
+                .build());
+
+        TradeDetails mf2 = createTrade("t-mf-2", portfolioId, LocalDateTime.of(2026, 1, 12, 10, 0));
+        mf2.setSymbol("INF206A01022");
+        mf2.setStatus(TradeStatus.OPEN);
+        mf2.getEntryInfo().setQuantity(5);
+        mf2.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("INF206A01022")
+                .isin("INF206A01022")
+                .description("Quant Small Cap Fund")
+                .build());
+
+        when(tradeDetailsService.findModelsByUserIdAndPortfolioId("test-user", portfolioId))
+                .thenReturn(List.of(mf1, mf2));
+        when(mutualFundNavClient.resolveMarks(org.mockito.ArgumentMatchers.anyMap()))
+                .thenReturn(Map.of(
+                        "INF247L01999", new am.trade.api.client.MutualFundNavMark(
+                                "INF247L01999", "Motilal Oswal Midcap Fund", 100.0, 99.0, LocalDate.of(2026, 12, 4)),
+                        "INF206A01022", new am.trade.api.client.MutualFundNavMark(
+                                "INF206A01022", "Quant Small Cap Fund", 200.0, 198.0, LocalDate.of(2026, 12, 4))));
+
+        List<TradeDetails> result = tradeManagementService.getAllTradesByTradePortfolioId(portfolioId);
+
+        assertEquals(2, result.size());
+        verify(mutualFundNavClient).resolveMarks(org.mockito.ArgumentMatchers.anyMap());
+        verifyNoMoreInteractions(mutualFundNavClient);
+        assertEquals(BigDecimal.valueOf(100.0), result.get(0).getCurrentPrice());
+        assertEquals(BigDecimal.valueOf(200.0), result.get(1).getCurrentPrice());
+    }
+
     private TradeDetails openTrade(String id, String portfolioId, LocalDate date, String symbol) {
         TradeDetails trade = createTrade(id, portfolioId, date.atStartOfDay());
         trade.setSymbol(symbol);
