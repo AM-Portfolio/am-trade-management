@@ -16,6 +16,7 @@ class SchemeMfInstrumentClassifierTest {
 
     @Test
     void isSchemeMfIsin_listedEtfOrEquity_false() {
+        assertFalse(SchemeMfInstrumentClassifier.isSchemeMfIsin("INFY"));
         assertFalse(SchemeMfInstrumentClassifier.isSchemeMfIsin("NIFTYBEES"));
         assertFalse(SchemeMfInstrumentClassifier.isSchemeMfIsin("INE002A01018"));
         assertFalse(SchemeMfInstrumentClassifier.isSchemeMfIsin(null));

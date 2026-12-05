@@ -13,6 +13,9 @@ import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 
 /**
  * Utility class for trade analytics operations
@@ -24,6 +27,9 @@ import java.util.List;
 public class TradeAnalyticsUtils {
 
     private final MarketDataClient marketDataClient;
+    private final Cache<HistoricalKey, List<PriceDataPoint>> historicalCache = Caffeine.newBuilder()
+            .expireAfterWrite(15, TimeUnit.MINUTES).maximumSize(5_000).build();
+    private record HistoricalKey(String symbol, LocalDateTime start, LocalDateTime end, String interval) {}
 
     /**
      * Fetch historical price data for a symbol between start and end dates
@@ -34,6 +40,9 @@ public class TradeAnalyticsUtils {
      * @return List of price data points
      */
     public List<PriceDataPoint> fetchHistoricalPriceData(String symbol, LocalDateTime startDate, LocalDateTime endDate) {
+        HistoricalKey key = new HistoricalKey(symbol == null ? "" : symbol.trim().toUpperCase(), startDate, endDate, "1H");
+        List<PriceDataPoint> cached = historicalCache.getIfPresent(key);
+        if (cached != null) return new ArrayList<>(cached);
         log.info("Fetching historical price data for {}, from {} to {}", symbol, startDate, endDate);
         
         try {
@@ -48,6 +57,7 @@ public class TradeAnalyticsUtils {
             
             // Convert the response to our internal PriceDataPoint model
             List<PriceDataPoint> priceDataPoints = MarketDataConverter.toPriceDataPoints(response);
+            if (priceDataPoints != null && !priceDataPoints.isEmpty()) historicalCache.put(key, List.copyOf(priceDataPoints));
             
             log.info("Successfully fetched {} price data points for {}", priceDataPoints.size(), symbol);
             return priceDataPoints;

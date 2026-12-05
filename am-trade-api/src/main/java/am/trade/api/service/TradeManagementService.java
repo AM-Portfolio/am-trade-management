@@ -1,6 +1,7 @@
 package am.trade.api.service;
 
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.TradeSummary;
 import am.trade.models.enums.TradeStatus;
 
@@ -10,11 +11,14 @@ import org.springframework.data.domain.Pageable;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Service interface for trade management operations including calendar-based analytics
  */
 public interface TradeManagementService {
+
+    Optional<CalendarLatestActivity> getLatestCalendarActivity(String portfolioId);
     
     /**
      * Get trade details for a specific day grouped by portfolio

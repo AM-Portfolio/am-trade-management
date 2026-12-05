@@ -31,7 +31,7 @@ public class RequestResponseLoggingInterceptor implements ClientHttpRequestInter
         
         // Generate and log curl command
         String curlCommand = generateCurlCommand(request, body);
-        log.info("Curl command: {}", curlCommand);
+        log.debug("Curl command: {}", curlCommand);
         
         // Execute the request
         long startTime = System.currentTimeMillis();
@@ -51,11 +51,11 @@ public class RequestResponseLoggingInterceptor implements ClientHttpRequestInter
      */
     public void logRequest(HttpMethod method, String url, String jsonBody) {
         try {
-            log.info("API Request: {} {} - Body: {}", method, url, jsonBody);
+            log.debug("API Request: {} {}", method, url);
             
             // Generate and log curl command
             String curlCommand = generateCurlCommand(method, url, jsonBody);
-            log.info("Curl command: {}", curlCommand);
+            log.debug("Curl command: {}", curlCommand);
         } catch (Exception e) {
             log.warn("Failed to log request: {}", e.getMessage());
         }
@@ -70,9 +70,7 @@ public class RequestResponseLoggingInterceptor implements ClientHttpRequestInter
     public <T> void logResponse(ResponseEntity<T> response, long startTime) {
         try {
             long duration = System.currentTimeMillis() - startTime;
-            log.info("API Response: Status: {} - Headers: {} - Body: {} - Duration: {}ms", 
-                    response.getStatusCode(), response.getHeaders(), 
-                    response.getBody(), duration);
+            log.debug("API Response: Status: {} - Duration: {}ms", response.getStatusCode(), duration);
         } catch (Exception e) {
             log.warn("Failed to log response: {}", e.getMessage());
         }
@@ -80,10 +78,7 @@ public class RequestResponseLoggingInterceptor implements ClientHttpRequestInter
     
     private void logRequest(HttpRequest request, byte[] body) {
         try {
-            String requestBody = new String(body, StandardCharsets.UTF_8);
-            log.info("API Request: {} {} - Headers: {} - Body: {}", 
-                    request.getMethod(), request.getURI(), 
-                    request.getHeaders(), requestBody);
+            log.debug("API Request: {} {}", request.getMethod(), request.getURI());
         } catch (Exception e) {
             log.warn("Failed to log request: {}", e.getMessage());
         }
@@ -93,11 +88,7 @@ public class RequestResponseLoggingInterceptor implements ClientHttpRequestInter
         try {
             // Copy the response body to a byte array to avoid consuming the stream
             byte[] responseBody = StreamUtils.copyToByteArray(response.getBody());
-            String responseBodyStr = new String(responseBody, StandardCharsets.UTF_8);
-            
-            log.info("API Response: Status: {} - Headers: {} - Body: {} - Duration: {}ms", 
-                    response.getStatusCode(), response.getHeaders(), 
-                    responseBodyStr, duration);
+            log.debug("API Response: Status: {} - Duration: {}ms", response.getStatusCode(), duration);
             
             // Create a new response with the copied body
             return new BufferedClientHttpResponse(response, responseBody);

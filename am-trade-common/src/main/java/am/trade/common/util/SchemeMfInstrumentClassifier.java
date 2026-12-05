@@ -21,7 +21,7 @@ public final class SchemeMfInstrumentClassifier {
             return false;
         }
         String u = isinOrSymbol.trim().toUpperCase(Locale.ROOT);
-        if (!u.startsWith("INF")) {
+        if (u.length() != 12 || !u.startsWith("INF")) {
             return false;
         }
         return !looksLikeListedEtfTicker(u);

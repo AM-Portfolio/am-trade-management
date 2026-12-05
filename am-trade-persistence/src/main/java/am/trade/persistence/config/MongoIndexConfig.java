@@ -93,6 +93,22 @@ public class MongoIndexConfig {
             log.error("[ERROR] idx_trade_user_portfolio_symbol FAILED", e);
         }
 
+        // Matches the v2 portfolio query's owner filter and stable default sort.
+        try {
+            tradeOps.ensureIndex(new Index()
+                    .on("userId", Sort.Direction.ASC)
+                    .on("portfolioId", Sort.Direction.ASC)
+                    .on("entryInfo.timestamp", Sort.Direction.DESC)
+                    .on("tradeId", Sort.Direction.ASC)
+                    .named("idx_trade_user_portfolio_date_trade")
+                    .background());
+            created++;
+            log.info("[OK] idx_trade_user_portfolio_date_trade");
+        } catch (Exception e) {
+            failed++;
+            log.error("[ERROR] idx_trade_user_portfolio_date_trade FAILED", e);
+        }
+
         // Index 2: Powers pagination queries sorted by entry date (most common sort)
         try {
             tradeOps.ensureIndex(new Index()
