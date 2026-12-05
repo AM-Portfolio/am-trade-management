@@ -108,6 +108,14 @@ class OrderCreateRequest(BaseModel):
     productMode: str | None = None
 
 
+class OrderPatchRequest(BaseModel):
+    walletId: str
+    limitPrice: str | None = None
+    quantity: str | None = None
+    updatedAt: datetime
+    idempotencyKey: str
+
+
 class OrderResponse(BaseModel):
     orderId: str
     walletId: str
