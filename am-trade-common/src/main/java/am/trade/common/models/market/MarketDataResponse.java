@@ -7,6 +7,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.Instant;
+
 @Data
 @Builder
 @NoArgsConstructor
@@ -22,6 +24,13 @@ public class MarketDataResponse {
     private Double change;
     /** Some dig OHLC payloads nest prior/session close here. */
     private Ohlc ohlc;
+    /** Optional upstream quote timestamp for live-session freshness validation. */
+    @JsonAlias({"quoteTime", "quote_time", "lastTradeTime", "last_trade_time", "updatedAt"})
+    private Instant timestamp;
+
+    public MarketDataResponse(Double lastPrice, Double previousClose, Double change, Ohlc ohlc) {
+        this(lastPrice, previousClose, change, ohlc, null);
+    }
 
     @Data
     @Builder

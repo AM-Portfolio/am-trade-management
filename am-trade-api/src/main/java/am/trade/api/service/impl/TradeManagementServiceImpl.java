@@ -15,11 +15,16 @@ import am.trade.api.client.MarketDataApiClient;
 import am.trade.api.client.MutualFundNavClient;
 import am.trade.api.client.MutualFundNavMark;
 import am.trade.common.models.InstrumentInfo;
+import am.trade.common.util.NseMarketCalendar;
 import am.trade.common.util.SchemeMfDisplayNames;
 import am.trade.common.util.SchemeMfInstrumentClassifier;
 import am.trade.common.util.ValidationUtils;
 
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.CacheManager;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -29,6 +34,7 @@ import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.Month;
@@ -51,6 +57,7 @@ import java.util.Optional;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -66,16 +73,65 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class TradeManagementServiceImpl implements TradeManagementService {
 
     private static final int DECIMAL_SCALE = 4;
-    private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final ZoneId MARKET_ZONE = NseMarketCalendar.MARKET_ZONE;
     private static final int HISTORICAL_CLOSE_CONCURRENCY = 6;
-    private static final AtomicInteger HIST_THREAD_SEQ = new AtomicInteger(1);
-    private static final ExecutorService HISTORICAL_CLOSE_EXECUTOR = Executors.newFixedThreadPool(
-            HISTORICAL_CLOSE_CONCURRENCY,
-            r -> {
-                Thread t = new Thread(r, "trade-hist-close-" + HIST_THREAD_SEQ.getAndIncrement());
-                t.setDaemon(true);
-                return t;
-            });
+    private final AtomicInteger histThreadSeq = new AtomicInteger(1);
+    private final Object executorLock = new Object();
+    private volatile Executor historicalCloseExecutor;
+    private volatile ExecutorService fallbackHistoricalExecutor;
+    private Clock clock = Clock.systemUTC();
+
+    @Value("${am.trade.market-data.nse-holidays:}")
+    private String nseHolidaysCsv = "";
+
+    @Autowired(required = false)
+    @Qualifier("tradeHistoricalCloseExecutor")
+    public void setHistoricalCloseExecutor(Executor historicalCloseExecutor) {
+        this.historicalCloseExecutor = historicalCloseExecutor;
+    }
+
+    void setClock(Clock clock) {
+        this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    void setNseHolidaysCsv(String nseHolidaysCsv) {
+        this.nseHolidaysCsv = nseHolidaysCsv != null ? nseHolidaysCsv : "";
+    }
+
+    LocalDate resolvePreviousTradingDate(LocalDate today) {
+        return NseMarketCalendar.previousTradingDay(today, NseMarketCalendar.parseHolidays(nseHolidaysCsv));
+    }
+
+    private Executor getHistoricalCloseExecutor() {
+        Executor configured = this.historicalCloseExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        ExecutorService existing = this.fallbackHistoricalExecutor;
+        if (existing != null && !existing.isShutdown()) {
+            return existing;
+        }
+        synchronized (executorLock) {
+            if (fallbackHistoricalExecutor == null || fallbackHistoricalExecutor.isShutdown()) {
+                fallbackHistoricalExecutor = Executors.newFixedThreadPool(
+                        HISTORICAL_CLOSE_CONCURRENCY,
+                        r -> {
+                            Thread t = new Thread(r, "trade-hist-close-" + histThreadSeq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+            }
+            return fallbackHistoricalExecutor;
+        }
+    }
+
+    @PreDestroy
+    void shutdownFallbackExecutor() {
+        ExecutorService pool = this.fallbackHistoricalExecutor;
+        if (pool != null) {
+            pool.shutdown();
+        }
+    }
 
     private record EquityPrice(TradeDetails trade, String symbol, BigDecimal currentPrice,
                                Double previousClose, LocalDate importDate, boolean absurdEntry) {}
@@ -461,7 +517,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             List<TradeDetails> healZeroCost = new ArrayList<>();
-            LocalDate previousDate = LocalDate.now(MARKET_ZONE).minusDays(1);
+            LocalDate previousDate = resolvePreviousTradingDate(LocalDate.now(clock.withZone(MARKET_ZONE)));
             List<EquityPrice> equityPrices = openTrades.stream()
                     .filter(trade -> !mfEnriched.contains(trade))
                     .map(trade -> resolveEquityPrice(trade, quotes))
@@ -864,7 +920,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     com.am.security.context.UserContext.clear();
                 }
             }
-        }, HISTORICAL_CLOSE_EXECUTOR)));
+        }, getHistoricalCloseExecutor())));
         futures.forEach(CompletableFuture::join);
         return closes;
     }

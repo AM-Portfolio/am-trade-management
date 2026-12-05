@@ -1,7 +1,9 @@
 package am.trade.api.client;
 
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
@@ -35,6 +37,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -54,15 +57,47 @@ public class MutualFundNavClient {
             new ParameterizedTypeReference<>() {};
     private static final long NEGATIVE_CACHE_MAX_TTL_MS = TimeUnit.MINUTES.toMillis(2);
     private static final int SEARCH_CONCURRENCY = 4;
-    private static final AtomicInteger SEARCH_THREAD_SEQ = new AtomicInteger(1);
+    private final AtomicInteger searchThreadSeq = new AtomicInteger(1);
+    private final Object executorLock = new Object();
+    private volatile Executor searchExecutor;
+    private volatile ExecutorService fallbackSearchExecutor;
 
-    private static final ExecutorService SEARCH_EXECUTOR = Executors.newFixedThreadPool(
-            SEARCH_CONCURRENCY,
-            r -> {
-                Thread t = new Thread(r, "mf-nav-search-" + SEARCH_THREAD_SEQ.getAndIncrement());
-                t.setDaemon(true);
-                return t;
-            });
+    @Autowired(required = false)
+    @Qualifier("mfCatalogSearchExecutor")
+    public void setSearchExecutor(Executor searchExecutor) {
+        this.searchExecutor = searchExecutor;
+    }
+
+    private Executor getSearchExecutor() {
+        Executor configured = this.searchExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        ExecutorService existing = this.fallbackSearchExecutor;
+        if (existing != null && !existing.isShutdown()) {
+            return existing;
+        }
+        synchronized (executorLock) {
+            if (fallbackSearchExecutor == null || fallbackSearchExecutor.isShutdown()) {
+                fallbackSearchExecutor = Executors.newFixedThreadPool(
+                        SEARCH_CONCURRENCY,
+                        r -> {
+                            Thread t = new Thread(r, "mf-nav-search-" + searchThreadSeq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+            }
+            return fallbackSearchExecutor;
+        }
+    }
+
+    @PreDestroy
+    void shutdownFallbackExecutor() {
+        ExecutorService pool = this.fallbackSearchExecutor;
+        if (pool != null) {
+            pool.shutdown();
+        }
+    }
 
     private record BatchFetchResult(Map<String, MutualFundNavMark> marks, boolean succeeded) {}
     private record SearchFetchResult(MutualFundNavMark mark, boolean succeeded) {}
@@ -270,7 +305,7 @@ public class MutualFundNavClient {
         }
         Map<String, CompletableFuture<MutualFundNavMark>> futures = new LinkedHashMap<>();
         for (String query : queries) {
-            futures.put(query, CompletableFuture.supplyAsync(() -> resolveSearchQuery(query), SEARCH_EXECUTOR));
+            futures.put(query, CompletableFuture.supplyAsync(() -> resolveSearchQuery(query), getSearchExecutor()));
         }
         Map<String, MutualFundNavMark> results = new HashMap<>();
         for (Map.Entry<String, CompletableFuture<MutualFundNavMark>> entry : futures.entrySet()) {

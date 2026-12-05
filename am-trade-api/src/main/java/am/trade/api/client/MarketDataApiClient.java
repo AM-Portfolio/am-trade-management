@@ -6,6 +6,7 @@ import am.trade.api.config.MarketDataApiConfig;
 import am.trade.common.models.market.MarketDataResponse;
 import am.trade.common.models.market.MarketDataResponseWrapper;
 import am.trade.common.models.market.OhlcDataRequest;
+import am.trade.common.util.NseMarketCalendar;
 import am.trade.exceptions.MarketDataUnavailableException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -24,11 +25,17 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.beans.factory.annotation.Value;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,13 +47,15 @@ import java.util.function.Supplier;
 public class MarketDataApiClient {
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
+            .findAndRegisterModules()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     /** Refresh service JWT a minute before expiry. */
     private static final long SERVICE_TOKEN_TTL_MS = TimeUnit.HOURS.toMillis(1);
     private static final long SERVICE_TOKEN_REFRESH_SKEW_MS = TimeUnit.MINUTES.toMillis(1);
     private static final int HISTORICAL_SYMBOL_BATCH_SIZE = 20;
-    private static final java.time.ZoneId MARKET_ZONE = java.time.ZoneId.of("Asia/Kolkata");
+    private static final java.time.ZoneId MARKET_ZONE = NseMarketCalendar.MARKET_ZONE;
+    private static final Duration MAX_FUTURE_QUOTE_SKEW = Duration.ofMinutes(5);
 
     private final MarketDataApiConfig config;
     private final RestTemplate restTemplate;
@@ -62,6 +71,7 @@ public class MarketDataApiClient {
 
     // Live equity quotes are shared market data, so identity is deliberately not part of the cache key.
     private record QuoteRequest(List<String> symbols, boolean refresh) {}
+    private record CachedQuote(MarketDataResponse response, Instant cachedAt) {}
     private record HistoricalRequest(String authorization, List<String> symbols, LocalDate asOf) {}
     private record HistoricalCloseKey(String symbol, LocalDate asOf) {}
     private record IsinBatchRequest(String authorization, List<String> isins) {}
@@ -74,8 +84,20 @@ public class MarketDataApiClient {
     @Value("${am.trade.market-data.quotes.force-refresh:false}")
     private boolean forceQuoteRefresh;
 
+    @Value("${am.trade.market-data.quotes.bypass-during-market-hours:false}")
+    private boolean bypassQuoteCacheDuringMarketHours;
+
+    @Value("${am.trade.market-data.quotes.max-age-seconds:120}")
+    private long quoteMaxAgeSeconds = 120;
+
+    @Value("${am.trade.market-data.nse-holidays:}")
+    private String nseHolidaysCsv = "";
+
+    private Clock clock = Clock.systemUTC();
+
+    private final long quoteTtlSeconds;
     private final com.github.benmanes.caffeine.cache.LoadingCache<String, Double> localCache;
-    private final com.github.benmanes.caffeine.cache.Cache<String, MarketDataResponse> quoteCache;
+    private final com.github.benmanes.caffeine.cache.Cache<String, CachedQuote> quoteCache;
     private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> missedQuoteCache;
     private final com.github.benmanes.caffeine.cache.Cache<HistoricalCloseKey, Double> historicalCloseCache =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
@@ -120,6 +142,7 @@ public class MarketDataApiClient {
         this.config = config;
         this.jwtSecret = jwtSecret != null ? jwtSecret : "";
         long quoteTtlSeconds = Math.max(1, quoteCacheTtlSeconds);
+        this.quoteTtlSeconds = quoteTtlSeconds;
         this.quoteCache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
                 .expireAfterWrite(quoteTtlSeconds, TimeUnit.SECONDS)
                 .maximumSize(10_000)
@@ -230,26 +253,23 @@ public class MarketDataApiClient {
         }
 
         List<String> cleanSymbols = symbols.stream()
-                .filter(s -> s != null && !s.trim().isEmpty())
-                .map(symbol -> {
-                    if (symbol.contains(":")) {
-                        return symbol.substring(symbol.lastIndexOf(":") + 1);
-                    }
-                    return symbol.trim();
-                })
+                .map(MarketDataApiClient::normalizeSymbol)
+                .filter(s -> s != null && !s.isEmpty())
                 .distinct()
                 .collect(java.util.stream.Collectors.toList());
 
         if (cleanSymbols.isEmpty()) {
             return new HashMap<>();
         }
+        ZonedDateTime nowIst = clock.instant().atZone(MARKET_ZONE);
+        Set<LocalDate> holidays = NseMarketCalendar.parseHolidays(nseHolidaysCsv);
+        boolean useQuoteCache = isQuoteCacheAllowed(nowIst, holidays);
         Map<String, MarketDataResponse> result = new HashMap<>();
         List<String> missing = new java.util.ArrayList<>();
-        boolean useQuoteCache = isL1CacheEnabled && !forceQuoteRefresh;
         for (String symbol : cleanSymbols) {
-            MarketDataResponse cached = useQuoteCache ? quoteCache.getIfPresent(symbol) : null;
-            if (cached != null) {
-                result.put(symbol, copyQuote(cached));
+            CachedQuote cached = useQuoteCache ? quoteCache.getIfPresent(symbol) : null;
+            if (cached != null && isCacheEntryValid(cached, nowIst, holidays)) {
+                result.put(symbol, copyQuote(cached.response()));
             } else if (!useQuoteCache || missedQuoteCache.getIfPresent(symbol) == null) {
                 missing.add(symbol);
             }
@@ -259,12 +279,15 @@ public class MarketDataApiClient {
             var request = new QuoteRequest(stableSymbols, forceQuoteRefresh);
             var shared = shareInFlight(quoteRequests, request,
                     () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
+            Instant nowInstant = clock.instant();
+            ZonedDateTime fetchedAtIst = nowInstant.atZone(MARKET_ZONE);
             shared.forEach((symbol, quote) -> {
                 if (quote == null) return;
                 MarketDataResponse copy = copyQuote(quote);
                 result.put(symbol, copy);
-                if (useQuoteCache && quote.getLastPrice() != null) {
-                    quoteCache.put(symbol, copyQuote(copy));
+                if (useQuoteCache && quote.getLastPrice() != null
+                        && isQuoteFresh(copy, fetchedAtIst, holidays)) {
+                    quoteCache.put(symbol, new CachedQuote(copyQuote(copy), nowInstant));
                 }
             });
             if (useQuoteCache) {
@@ -279,10 +302,69 @@ public class MarketDataApiClient {
         return result;
     }
 
+    void setClock(Clock clock) {
+        this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    private boolean isQuoteCacheAllowed(ZonedDateTime nowIst, Set<LocalDate> holidays) {
+        if (forceQuoteRefresh || !isL1CacheEnabled) {
+            return false;
+        }
+        return !(bypassQuoteCacheDuringMarketHours && NseMarketCalendar.isMarketOpen(nowIst, holidays));
+    }
+
+    private boolean isCacheEntryValid(CachedQuote entry, ZonedDateTime nowIst, Set<LocalDate> holidays) {
+        if (entry == null || entry.response() == null) {
+            return false;
+        }
+        ZonedDateTime cachedIst = entry.cachedAt().atZone(MARKET_ZONE);
+        LocalDate today = nowIst.toLocalDate();
+        if (NseMarketCalendar.isTradingDay(today, holidays)) {
+            ZonedDateTime todayOpen = NseMarketCalendar.sessionOpenIst(today);
+            if (!nowIst.isBefore(todayOpen) && cachedIst.isBefore(todayOpen)) {
+                return false;
+            }
+        }
+        return isQuoteFresh(entry.response(), nowIst, holidays);
+    }
+
+    private boolean isQuoteFresh(MarketDataResponse quote, ZonedDateTime nowIst, Set<LocalDate> holidays) {
+        Instant timestamp = quote.getTimestamp();
+        if (timestamp == null) {
+            return true;
+        }
+        Instant now = nowIst.toInstant();
+        if (timestamp.isAfter(now.plus(MAX_FUTURE_QUOTE_SKEW))) {
+            return false;
+        }
+        if (NseMarketCalendar.isMarketOpen(nowIst, holidays)) {
+            long effectiveMaxAge = Math.max(quoteTtlSeconds, quoteMaxAgeSeconds);
+            if (timestamp.isBefore(now.minusSeconds(effectiveMaxAge))) {
+                return false;
+            }
+            ZonedDateTime todayOpen = NseMarketCalendar.sessionOpenIst(nowIst.toLocalDate());
+            if (timestamp.isBefore(todayOpen.toInstant())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String normalizeSymbol(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        int colon = trimmed.lastIndexOf(':');
+        String base = colon >= 0 ? trimmed.substring(colon + 1).trim() : trimmed;
+        return base.isEmpty() ? null : base.toUpperCase(Locale.ROOT);
+    }
+
     private static MarketDataResponse copyQuote(MarketDataResponse quote) {
         var ohlc = quote.getOhlc();
         return new MarketDataResponse(quote.getLastPrice(), quote.getPreviousClose(), quote.getChange(),
-                ohlc == null ? null : new MarketDataResponse.Ohlc(ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose()));
+                ohlc == null ? null : new MarketDataResponse.Ohlc(ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose()),
+                quote.getTimestamp());
     }
 
     private Map<String, Double> fetchFromApi(Iterable<? extends String> missingSymbols) {
@@ -331,8 +413,8 @@ public class MarketDataApiClient {
 
                 if (responses != null) {
                     responses.forEach((key, response) -> {
-                        String symbolKey = key.contains(":") ? key.substring(key.lastIndexOf(":") + 1) : key;
-                        if (response == null) {
+                        String symbolKey = normalizeSymbol(key);
+                        if (symbolKey == null || response == null) {
                             return;
                         }
                         Double resolvedPrev = response.resolvePreviousClose();
@@ -375,20 +457,30 @@ public class MarketDataApiClient {
         if (asOf == null || symbols == null || symbols.isEmpty()) {
             return closes;
         }
-        boolean cachePastDate = isL1CacheEnabled && asOf.isBefore(LocalDate.now(MARKET_ZONE));
+        boolean cachePastDate = isL1CacheEnabled && asOf.isBefore(LocalDate.now(clock.withZone(MARKET_ZONE)));
         List<String> missing = new java.util.ArrayList<>(symbols.size());
+        Set<String> seenMissing = new java.util.HashSet<>(symbols.size());
         if (cachePastDate) {
             for (String symbol : symbols) {
-                HistoricalCloseKey cacheKey = new HistoricalCloseKey(symbol, asOf);
+                String normalized = normalizeSymbol(symbol);
+                if (normalized == null) {
+                    continue;
+                }
+                HistoricalCloseKey cacheKey = new HistoricalCloseKey(normalized, asOf);
                 Double cached = historicalCloseCache.getIfPresent(cacheKey);
                 if (cached != null) {
-                    closes.put(symbol, cached);
-                } else if (missedHistoricalCloseCache.getIfPresent(cacheKey) == null) {
-                    missing.add(symbol);
+                    closes.put(normalized, cached);
+                } else if (missedHistoricalCloseCache.getIfPresent(cacheKey) == null && seenMissing.add(normalized)) {
+                    missing.add(normalized);
                 }
             }
         } else {
-            missing.addAll(symbols);
+            for (String symbol : symbols) {
+                String normalized = normalizeSymbol(symbol);
+                if (normalized != null && seenMissing.add(normalized)) {
+                    missing.add(normalized);
+                }
+            }
         }
         // Keep existing chunk boundaries and allow each caller to mutate its result.
         for (int start = 0; start < missing.size(); start += HISTORICAL_SYMBOL_BATCH_SIZE) {

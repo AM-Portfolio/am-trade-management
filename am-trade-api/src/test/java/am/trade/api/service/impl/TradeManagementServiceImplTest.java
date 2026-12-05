@@ -185,7 +185,8 @@ class TradeManagementServiceImplTest {
         String portfolioId = "test-portfolio";
         LocalDate early = LocalDate.of(2020, 7, 10);
         LocalDate later = early.plusDays(1);
-        LocalDate previous = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1);
+        LocalDate previous = am.trade.common.util.NseMarketCalendar.previousTradingDay(
+                LocalDate.now(ZoneId.of("Asia/Kolkata")), java.util.Set.of());
         TradeDetails first = openTrade("t1", portfolioId, early, "INFY");
         TradeDetails second = openTrade("t2", portfolioId, early, "INFY");
         TradeDetails third = openTrade("t3", portfolioId, later, "INFY");
@@ -295,6 +296,35 @@ class TradeManagementServiceImplTest {
         verifyNoMoreInteractions(mutualFundNavClient);
         assertEquals(BigDecimal.valueOf(100.0), result.get(0).getCurrentPrice());
         assertEquals(BigDecimal.valueOf(200.0), result.get(1).getCurrentPrice());
+    }
+
+    @Test
+    void fetchHistoricalCloses_resolvesPreviousTradingSessionAcrossMondayAndHolidays() {
+        String portfolioId = "holiday-portfolio";
+        LocalDate importDay = LocalDate.of(2026, 10, 1);
+        LocalDate tuesdayAfterHoliday = LocalDate.of(2026, 10, 20);
+        LocalDate expectedPrevious = LocalDate.of(2026, 10, 16); // Monday Oct 19 holiday -> Friday Oct 16
+
+        tradeManagementService.setNseHolidaysCsv("2026-10-19");
+        tradeManagementService.setClock(java.time.Clock.fixed(
+                tuesdayAfterHoliday.atTime(10, 30).atZone(ZoneId.of("Asia/Kolkata")).toInstant(),
+                java.time.ZoneOffset.UTC));
+
+        TradeDetails trade = openTrade("t-hol-1", portfolioId, importDay, "INFY");
+        when(tradeDetailsService.findModelsByUserIdAndPortfolioId("test-user", portfolioId))
+                .thenReturn(List.of(trade));
+        when(marketDataApiClient.getQuotes(List.of("INFY")))
+                .thenReturn(Map.of("INFY", MarketDataResponse.builder().lastPrice(110.0).build()));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("INFY"), importDay))
+                .thenReturn(Map.of("INFY", 90.0));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("INFY"), expectedPrevious))
+                .thenReturn(Map.of("INFY", 100.0));
+
+        List<TradeDetails> result = tradeManagementService.getAllTradesByTradePortfolioId(portfolioId);
+
+        assertEquals(new BigDecimal("20.0"), result.get(0).getMetrics().getTodayProfitLoss());
+        verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), expectedPrevious);
+        verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), importDay);
     }
 
     private TradeDetails openTrade(String id, String portfolioId, LocalDate date, String symbol) {
