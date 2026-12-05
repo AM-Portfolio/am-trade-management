@@ -6,6 +6,7 @@ import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.AssetAllocation;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.TradeMetrics;
 import am.trade.common.util.CdslAggregatorBooks;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -21,12 +22,14 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -38,6 +41,7 @@ import java.util.stream.Collectors;
 public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
 
     private static final String DEMO_DISPLAY_NAME = "Demo Portfolio";
+    private static final int TRADE_ID_BATCH_SIZE = 200;
 
     private final PortfolioService portfolioService;
     private final TradeDetailsService tradeDetailsService;
@@ -128,7 +132,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         List<TradeDetails> relevantTrades = trades.stream()
             .filter(trade -> {
                 LocalDate tradeDate = trade.getTradeDate();
-                return !tradeDate.isBefore(startDate) && !tradeDate.isAfter(endDate);
+                return tradeDate != null && !tradeDate.isBefore(startDate) && !tradeDate.isAfter(endDate);
             })
             .collect(Collectors.toList());
         
@@ -142,9 +146,13 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         
         while (!currentDate.isAfter(endDate)) {
             // Add current day's profit/loss to cumulative performance
-            List<TradeDetails> dailyTrades = tradesByDate.getOrDefault(currentDate, new ArrayList<>());
+            List<TradeDetails> dailyTrades = tradesByDate.getOrDefault(currentDate, List.of());
             Double dailyProfitLoss = dailyTrades.stream()
-                .mapToDouble(trade -> trade.getMetrics().getProfitLoss().doubleValue())
+                .map(TradeDetails::getMetrics)
+                .filter(Objects::nonNull)
+                .map(TradeMetrics::getProfitLoss)
+                .filter(Objects::nonNull)
+                .mapToDouble(BigDecimal::doubleValue)
                 .sum();
             
             cumulativePerformance += dailyProfitLoss;
@@ -209,12 +217,11 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
             portfolios = List.of();
         }
 
-        portfolios = normalizeOwnerPortfolios(portfolios, ownerId);
-        portfolios = dropEmptyCdslAggregatorShells(portfolios);
-
         // Personal DEMO stubs persisted on inject must not survive once am-portfolio
         // soft-hides Demo (real broker present → ensure returns null).
         String ensuredPersonalDemoId = amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
+        portfolios = normalizeOwnerPortfolios(portfolios, ownerId, ensuredPersonalDemoId);
+        portfolios = dropEmptyCdslAggregatorShells(portfolios);
         if (ensuredPersonalDemoId == null || ensuredPersonalDemoId.isBlank()) {
             portfolios = dropDemoNamedRows(portfolios, ownerId);
         } else {
@@ -232,54 +239,61 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
 
         // Unknown-cost demat books often persist metrics.totalValue=0; refresh from
         // trade live/import marks so portfolio cards match holdings market value.
-        for (PortfolioModel portfolio : portfolios) {
-            refreshTotalValueFromTrades(portfolio);
-        }
+        refreshTotalValuesFromTrades(portfolios);
 
         return portfolios;
     }
 
-    /**
-     * Recompute {@code metrics.totalValue} from open trade cost / live / import marks.
-     * Persists when the ledger was zero (or missing) but marks yield a positive sum.
-     */
-    void refreshTotalValueFromTrades(PortfolioModel portfolio) {
-        if (portfolio == null || portfolio.getTradeIds() == null || portfolio.getTradeIds().isEmpty()) {
+    private void refreshTotalValuesFromTrades(List<PortfolioModel> portfolios) {
+        List<String> ids = portfolios.stream()
+                .map(PortfolioModel::getTradeIds)
+                .filter(Objects::nonNull)
+                .flatMap(List::stream)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        Map<String, BigDecimal> values = new HashMap<>();
+        Set<String> unavailableIds = new HashSet<>();
+        for (int start = 0; start < ids.size(); start += TRADE_ID_BATCH_SIZE) {
+            List<String> batch = ids.subList(start, Math.min(start + TRADE_ID_BATCH_SIZE, ids.size()));
+            try {
+                for (TradeDetails trade : tradeDetailsService.findModelsByTradeIds(batch)) {
+                    values.merge(trade.getTradeId(),
+                            TradeProcessingServiceImpl.resolvePositionMarketOrCostValue(trade), BigDecimal::add);
+                }
+            } catch (Exception e) {
+                unavailableIds.addAll(batch);
+                log.warn("Could not refresh valuations for batch of {} trades", batch.size(), e);
+            }
+        }
+        for (PortfolioModel portfolio : portfolios) {
+            List<String> tradeIds = portfolio.getTradeIds();
+            // A failed chunk leaves the ledger fallback intact for every affected portfolio.
+            if (tradeIds != null && tradeIds.stream().noneMatch(unavailableIds::contains)) {
+                BigDecimal total = tradeIds.stream().distinct()
+                        .map(id -> values.getOrDefault(id, BigDecimal.ZERO))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+                applyRefreshedTotalValue(portfolio, total);
+            }
+        }
+    }
+
+    private void applyRefreshedTotalValue(PortfolioModel portfolio, BigDecimal total) {
+        PortfolioMetrics metrics = portfolio.getMetrics();
+        BigDecimal existing = metrics != null ? metrics.getTotalValue() : null;
+        if (total.signum() <= 0 || (existing != null && existing.signum() > 0
+                && existing.subtract(total).abs().compareTo(BigDecimal.ONE) <= 0)) {
             return;
         }
+        if (metrics == null) {
+            metrics = PortfolioMetrics.builder().build();
+            portfolio.setMetrics(metrics);
+        }
+        metrics.setTotalValue(total);
         try {
-            List<TradeDetails> trades = tradeDetailsService.findModelsByTradeIds(portfolio.getTradeIds());
-            if (trades == null || trades.isEmpty()) {
-                return;
-            }
-            BigDecimal liveTotal = BigDecimal.ZERO;
-            for (TradeDetails trade : trades) {
-                liveTotal = liveTotal.add(TradeProcessingServiceImpl.resolvePositionMarketOrCostValue(trade));
-            }
-            if (liveTotal.compareTo(BigDecimal.ZERO) <= 0) {
-                return;
-            }
-            PortfolioMetrics metrics = portfolio.getMetrics();
-            BigDecimal existing = metrics != null ? metrics.getTotalValue() : null;
-            boolean needsUpdate = existing == null || existing.compareTo(BigDecimal.ZERO) <= 0
-                    || existing.subtract(liveTotal).abs().compareTo(BigDecimal.ONE) > 0;
-            if (!needsUpdate) {
-                return;
-            }
-            if (metrics == null) {
-                metrics = PortfolioMetrics.builder().build();
-                portfolio.setMetrics(metrics);
-            }
-            metrics.setTotalValue(liveTotal);
-            try {
-                portfolioService.savePortfolio(portfolio);
-            } catch (Exception persistEx) {
-                log.warn("Could not persist refreshed totalValue for {}: {}",
-                        portfolio.getPortfolioId(), persistEx.getMessage());
-            }
+            portfolioService.savePortfolio(portfolio);
         } catch (Exception e) {
-            log.warn("refreshTotalValueFromTrades failed for {}: {}",
-                    portfolio.getPortfolioId(), e.getMessage());
+            log.warn("Could not persist refreshed totalValue for {}: {}", portfolio.getPortfolioId(), e.getMessage());
         }
     }
 
@@ -287,7 +301,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
      * Dedup + demo naming so Trade UI never shows two identical broker cards
      * while the sidebar says Demo Portfolio.
      */
-    List<PortfolioModel> normalizeOwnerPortfolios(List<PortfolioModel> raw, String ownerId) {
+    List<PortfolioModel> normalizeOwnerPortfolios(List<PortfolioModel> raw, String ownerId, String personalDemoId) {
         if (raw == null || raw.isEmpty()) {
             return new ArrayList<>();
         }
@@ -296,25 +310,18 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         // "Upstox" + demo-id-"Upstox" become "Upstox" + "Demo Portfolio" and both stay.
         List<PortfolioModel> byId = dedupeByPortfolioId(raw);
         List<PortfolioModel> collapsed = collapseSameNameDuplicates(byId);
-        String personalDemoId = null;
-        boolean needsPersonalId = collapsed.stream()
-                .anyMatch(p -> p != null && isDemoPortfolioId(p.getPortfolioId()));
-        if (needsPersonalId) {
-            personalDemoId = amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
-        }
-        final String resolvedPersonalId = personalDemoId;
         List<PortfolioModel> out = new ArrayList<>();
         for (PortfolioModel p : collapsed) {
             if (p == null) {
                 continue;
             }
             if (isDemoPortfolioId(p.getPortfolioId())) {
-                if (resolvedPersonalId == null || resolvedPersonalId.isBlank()) {
+                if (personalDemoId == null || personalDemoId.isBlank()) {
                     // Do not emit the shared template UUID as a user-visible book.
                     log.info("Dropping shared demo template id from owner list ownerId={}", ownerId);
                     continue;
                 }
-                out.add(cloneDemoPortfolio(p, ownerId, resolvedPersonalId));
+                out.add(cloneDemoPortfolio(p, ownerId, personalDemoId));
             } else {
                 out.add(p);
             }

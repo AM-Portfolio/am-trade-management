@@ -2,7 +2,11 @@ package am.trade.api.service.impl;
 
 import am.trade.api.client.AmPortfolioDemoClient;
 import am.trade.common.models.AssetAllocation;
+import am.trade.common.models.EntryExitInfo;
+import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
+import am.trade.common.models.TradeDetails;
+import am.trade.common.models.TradeMetrics;
 import am.trade.models.enums.AssetClass;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -14,8 +18,10 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -24,6 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -55,6 +63,32 @@ class PortfolioSummaryServiceImplNormalizeTest {
     }
 
     @Test
+    void portfolioPerformanceCarriesForwardDaysWithoutProfitLoss() {
+        LocalDate first = LocalDate.of(2026, 12, 1);
+        LocalDate second = first.plusDays(1);
+        LocalDate third = second.plusDays(1);
+        List<String> ids = List.of("gain", "open", "incomplete", "loss", "undated");
+        when(portfolioService.findByPortfolioId("fixture")).thenReturn(Optional.of(
+                PortfolioModel.builder().portfolioId("fixture").tradeIds(ids).build()));
+        when(tradeDetailsService.findModelsByTradeIds(ids)).thenReturn(List.of(
+                performanceTrade(first, TradeMetrics.builder().profitLoss(new BigDecimal("120.50")).build()),
+                performanceTrade(first, null),
+                performanceTrade(second, TradeMetrics.builder().build()),
+                performanceTrade(third, TradeMetrics.builder().profitLoss(new BigDecimal("-20.50")).build()),
+                TradeDetails.builder().metrics(TradeMetrics.builder().profitLoss(BigDecimal.TEN).build()).build()));
+
+        assertEquals(Map.of(first, 120.5, second, 120.5, third, 100.0),
+                service.getPortfolioPerformance("fixture", first, third));
+    }
+
+    private static TradeDetails performanceTrade(LocalDate date, TradeMetrics metrics) {
+        return TradeDetails.builder()
+                .entryInfo(EntryExitInfo.builder().timestamp(date.atStartOfDay()).build())
+                .metrics(metrics)
+                .build();
+    }
+
+    @Test
     void normalize_dedupesSamePortfolioId_andRenamesDemo() {
         String owner = "owner-" + UUID.randomUUID();
         PortfolioModel a = PortfolioModel.builder()
@@ -70,7 +104,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .tradeIds(List.of("t1"))
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(a, b), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(a, b), owner, personalDemoId);
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
@@ -95,7 +129,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .tradeIds(List.of("t1", "t2", "t3"))
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(upstoxClone, demoRow), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(upstoxClone, demoRow), owner, personalDemoId);
 
         assertEquals(1, out.size());
         assertEquals(otherId, out.get(0).getPortfolioId());
@@ -120,7 +154,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .tradeIds(List.of("t4"))
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(a, b), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(a, b), owner, personalDemoId);
 
         assertEquals(2, out.size());
         assertTrue(out.stream().anyMatch(p -> idA.equals(p.getPortfolioId())));
@@ -146,6 +180,48 @@ class PortfolioSummaryServiceImplNormalizeTest {
         assertEquals(personalDemoId, out.get(0).getPortfolioId());
         assertNotEquals(demoId, out.get(0).getPortfolioId());
         assertEquals(owner, out.get(0).getOwnerId());
+    }
+
+    @Test
+    void ownerSummaryBatchesTradeReadsAndPreservesPerPortfolioTotals() {
+        String owner = "test-owner";
+        PortfolioModel first = portfolio(owner, "first", "t1", "t1");
+        PortfolioModel second = portfolio(owner, "second", "t2");
+        PortfolioModel demo = portfolio(owner, demoId, "t3");
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(first, second, demo));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("t1", "t2", "t3")))
+                .thenReturn(List.of(trade("t1", "100"), trade("t2", "200"), trade("t3", "300")));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("first", "second", personalDemoId), result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(List.of(new BigDecimal("100"), new BigDecimal("200"), new BigDecimal("300")),
+                result.stream().map(p -> p.getMetrics().getTotalValue()).toList());
+        verify(tradeDetailsService).findModelsByTradeIds(List.of("t1", "t2", "t3"));
+        verify(amPortfolioDemoClient).ensurePersonalDemoId(owner);
+    }
+
+    @Test
+    void ownerSummaryKeepsSavedTotalsWhenTradeReadFails() {
+        String owner = "test-owner";
+        PortfolioModel first = portfolio(owner, "first", "t1");
+        first.setMetrics(PortfolioMetrics.builder().totalValue(new BigDecimal("100")).build());
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(first));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("t1"))).thenThrow(new IllegalStateException("test read failure"));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(new BigDecimal("100"), result.get(0).getMetrics().getTotalValue());
+        verify(portfolioService, never()).savePortfolio(any());
+    }
+
+    private static PortfolioModel portfolio(String owner, String id, String... tradeIds) {
+        return PortfolioModel.builder().ownerId(owner).portfolioId(id).name(id).tradeIds(List.of(tradeIds)).build();
+    }
+
+    private static TradeDetails trade(String id, String cost) {
+        return TradeDetails.builder().tradeId(id)
+                .entryInfo(EntryExitInfo.builder().totalValue(new BigDecimal(cost)).build()).build();
     }
 
     @Test
@@ -192,7 +268,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .ownerId(owner)
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner, personalDemoId);
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
@@ -203,14 +279,13 @@ class PortfolioSummaryServiceImplNormalizeTest {
     @Test
     void normalize_dropsSharedDemoWhenEnsureReturnsNull() {
         String owner = "owner-" + UUID.randomUUID();
-        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
         PortfolioModel row = PortfolioModel.builder()
                 .portfolioId(demoId)
                 .name("Zerodha")
                 .ownerId(owner)
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner, null);
 
         assertTrue(out.isEmpty());
     }
@@ -230,7 +305,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .assetAllocations(List.of(equity))
                 .build();
 
-        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner);
+        List<PortfolioModel> out = service.normalizeOwnerPortfolios(List.of(row), owner, personalDemoId);
 
         assertEquals(1, out.size());
         assertEquals(DEMO_DISPLAY_NAME, out.get(0).getName());
@@ -260,7 +335,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
                 .build();
 
         List<PortfolioModel> out = service.normalizeOwnerPortfolios(
-                List.of(staleMoreTrades, freshFewerTrades), owner);
+                List.of(staleMoreTrades, freshFewerTrades), owner, personalDemoId);
 
         assertEquals(1, out.size());
         assertEquals(1, out.get(0).getTradeIds().size());
@@ -269,8 +344,8 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
     @Test
     void normalize_nullAndEmpty_returnsEmpty() {
-        assertTrue(service.normalizeOwnerPortfolios(null, "o").isEmpty());
-        assertTrue(service.normalizeOwnerPortfolios(List.of(), "o").isEmpty());
+        assertTrue(service.normalizeOwnerPortfolios(null, "o", null).isEmpty());
+        assertTrue(service.normalizeOwnerPortfolios(List.of(), "o", null).isEmpty());
     }
 
     @Test

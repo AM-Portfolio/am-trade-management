@@ -83,7 +83,6 @@ public class TradeApiServiceImpl implements TradeApiService {
     public Page<TradeDetails> getTradeDetailsByPortfolioAndSymbolsPage(String portfolioId, List<String> symbols, Pageable pageable) {
         log.info("Service: Fetching paginated trade details for portfolio: {} with symbols: {}", portfolioId, symbols);
         
-        String currentUserId = UserContext.getUserIdOrThrow();
         Page<TradeDetails> tradePage = tradeManagementService.getTradesBySymbolsPage(portfolioId, symbols, pageable);
 
         // Verify valid structure only (ownership is now verified by the DB query)
@@ -99,7 +98,7 @@ public class TradeApiServiceImpl implements TradeApiService {
                 })
                 .collect(Collectors.toList());
 
-        return new org.springframework.data.domain.PageImpl<>(validTrades, pageable, tradePage.getTotalElements());
+        return new org.springframework.data.domain.PageImpl<>(validTrades, tradePage.getPageable(), tradePage.getTotalElements());
     }
 
     @Override

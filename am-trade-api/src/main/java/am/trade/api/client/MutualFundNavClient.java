@@ -1,7 +1,9 @@
 package am.trade.api.client;
 
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpEntity;
@@ -15,6 +17,9 @@ import org.springframework.web.client.RestTemplate;
 
 import am.trade.common.util.SchemeMfDisplayNames;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -24,12 +29,20 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Scheme EOD NAV from am-parser {@code POST /v1/mutual-fund/nav/batch}.
@@ -42,13 +55,65 @@ public class MutualFundNavClient {
 
     private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE =
             new ParameterizedTypeReference<>() {};
+    private static final long NEGATIVE_CACHE_MAX_TTL_MS = TimeUnit.MINUTES.toMillis(2);
+    private static final int SEARCH_CONCURRENCY = 4;
+    private final AtomicInteger searchThreadSeq = new AtomicInteger(1);
+    private final Object executorLock = new Object();
+    private volatile Executor searchExecutor;
+    private volatile ExecutorService fallbackSearchExecutor;
+
+    @Autowired(required = false)
+    @Qualifier("mfCatalogSearchExecutor")
+    public void setSearchExecutor(Executor searchExecutor) {
+        this.searchExecutor = searchExecutor;
+    }
+
+    private Executor getSearchExecutor() {
+        Executor configured = this.searchExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        ExecutorService existing = this.fallbackSearchExecutor;
+        if (existing != null && !existing.isShutdown()) {
+            return existing;
+        }
+        synchronized (executorLock) {
+            if (fallbackSearchExecutor == null || fallbackSearchExecutor.isShutdown()) {
+                fallbackSearchExecutor = Executors.newFixedThreadPool(
+                        SEARCH_CONCURRENCY,
+                        r -> {
+                            Thread t = new Thread(r, "mf-nav-search-" + searchThreadSeq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+            }
+            return fallbackSearchExecutor;
+        }
+    }
+
+    @PreDestroy
+    void shutdownFallbackExecutor() {
+        ExecutorService pool = this.fallbackSearchExecutor;
+        if (pool != null) {
+            pool.shutdown();
+        }
+    }
+
+    private record BatchFetchResult(Map<String, MutualFundNavMark> marks, boolean succeeded) {}
+    private record SearchFetchResult(MutualFundNavMark mark, boolean succeeded) {}
 
     private final RestTemplate restTemplate;
     private final String catalogBaseUrl;
     private final int maxBatch;
     private final long cacheTtlMs;
-    private final Map<String, MutualFundNavMark> markByIsin = new ConcurrentHashMap<>();
-    private volatile long batchLoadedAt;
+    private final Cache<String, MutualFundNavMark> markByIsin;
+    private final Cache<String, Boolean> missedBatchIsins;
+    private final Cache<String, MutualFundNavMark> searchHitByQuery;
+    private final Cache<String, Boolean> missedSearchQueries;
+    private final ConcurrentHashMap<List<String>, CompletableFuture<BatchFetchResult>> inFlightBatches =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<SearchFetchResult>> inFlightSearches =
+            new ConcurrentHashMap<>();
 
     @Autowired
     public MutualFundNavClient(
@@ -78,6 +143,23 @@ public class MutualFundNavClient {
         this.maxBatch = maxBatch > 0 ? maxBatch : 200;
         int ttlMinutes = cacheTtlMinutes > 0 ? cacheTtlMinutes : 10;
         this.cacheTtlMs = TimeUnit.MINUTES.toMillis(ttlMinutes);
+        long negativeTtlMs = Math.min(this.cacheTtlMs, NEGATIVE_CACHE_MAX_TTL_MS);
+        this.markByIsin = Caffeine.newBuilder()
+                .expireAfterWrite(this.cacheTtlMs, TimeUnit.MILLISECONDS)
+                .maximumSize(10_000)
+                .build();
+        this.missedBatchIsins = Caffeine.newBuilder()
+                .expireAfterWrite(negativeTtlMs, TimeUnit.MILLISECONDS)
+                .maximumSize(10_000)
+                .build();
+        this.searchHitByQuery = Caffeine.newBuilder()
+                .expireAfterWrite(this.cacheTtlMs, TimeUnit.MILLISECONDS)
+                .maximumSize(10_000)
+                .build();
+        this.missedSearchQueries = Caffeine.newBuilder()
+                .expireAfterWrite(negativeTtlMs, TimeUnit.MILLISECONDS)
+                .maximumSize(10_000)
+                .build();
     }
 
     private static RestTemplate createRestTemplate(int connectMs, int readMs) {
@@ -104,23 +186,99 @@ public class MutualFundNavClient {
 
         Map<String, MutualFundNavMark> result = new HashMap<>();
         List<String> needFetch = new ArrayList<>();
-        long now = System.currentTimeMillis();
-        boolean cacheFresh = batchLoadedAt > 0 && (now - batchLoadedAt) < cacheTtlMs;
         for (String key : keys) {
-            MutualFundNavMark cached = markByIsin.get(key);
-            if (cacheFresh && cached != null && cached.nav() > 0) {
+            MutualFundNavMark cached = markByIsin.getIfPresent(key);
+            if (cached != null && cached.nav() > 0) {
                 result.put(key, cached);
-            } else {
+            } else if (missedBatchIsins.getIfPresent(key) == null) {
                 needFetch.add(key);
             }
         }
         if (!needFetch.isEmpty()) {
-            Map<String, MutualFundNavMark> batch = fetchAllChunks(needFetch);
-            for (Map.Entry<String, MutualFundNavMark> e : batch.entrySet()) {
+            String base = trimSlash(catalogBaseUrl);
+            if (base == null || base.isBlank()) {
+                return result;
+            }
+            BatchFetchResult batchResult = fetchAllChunks(needFetch);
+            for (Map.Entry<String, MutualFundNavMark> e : batchResult.marks().entrySet()) {
                 markByIsin.put(e.getKey(), e.getValue());
                 result.put(e.getKey(), e.getValue());
             }
-            batchLoadedAt = System.currentTimeMillis();
+            if (batchResult.succeeded()) {
+                for (String requested : needFetch) {
+                    if (!batchResult.marks().containsKey(requested)) {
+                        missedBatchIsins.put(requested, Boolean.TRUE);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Batch-resolve marks for all ISINs in a single pass: one chunked batch lookup,
+     * followed by bounded-parallel deduplicated catalog search for batch misses.
+     */
+    public Map<String, MutualFundNavMark> resolveMarks(Map<String, String> isinToBrokerDescription) {
+        if (isinToBrokerDescription == null || isinToBrokerDescription.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> normalizedInputs = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : isinToBrokerDescription.entrySet()) {
+            String key = normalize(entry.getKey());
+            if (key != null && key.startsWith("INF")) {
+                normalizedInputs.putIfAbsent(key, entry.getValue());
+            }
+        }
+        if (normalizedInputs.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<String, MutualFundNavMark> result = new HashMap<>(getMarks(normalizedInputs.keySet()));
+        String base = trimSlash(catalogBaseUrl);
+        if (base == null || base.isBlank()) {
+            return result;
+        }
+
+        Map<String, List<String>> isinsByQuery = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : normalizedInputs.entrySet()) {
+            String key = entry.getKey();
+            MutualFundNavMark existing = result.get(key);
+            if (existing != null && existing.nav() > 0) {
+                continue;
+            }
+            String query = SchemeMfDisplayNames.searchQueryFromBrokerDescription(entry.getValue());
+            if (query == null || query.isBlank()) {
+                continue;
+            }
+            MutualFundNavMark hit = searchHitByQuery.getIfPresent(query);
+            if (hit != null && hit.nav() > 0) {
+                MutualFundNavMark bridged = bridgeMark(key, hit);
+                markByIsin.put(key, bridged);
+                result.put(key, bridged);
+                continue;
+            }
+            if (missedSearchQueries.getIfPresent(query) != null) {
+                continue;
+            }
+            isinsByQuery.computeIfAbsent(query, ignored -> new ArrayList<>()).add(key);
+        }
+
+        if (isinsByQuery.isEmpty()) {
+            return result;
+        }
+
+        Map<String, MutualFundNavMark> queryResults = executeSearchQueries(isinsByQuery.keySet());
+        for (Map.Entry<String, List<String>> entry : isinsByQuery.entrySet()) {
+            MutualFundNavMark searched = queryResults.get(entry.getKey());
+            if (searched == null || searched.nav() <= 0) {
+                continue;
+            }
+            for (String key : entry.getValue()) {
+                MutualFundNavMark bridged = bridgeMark(key, searched);
+                markByIsin.put(key, bridged);
+                result.put(key, bridged);
+            }
         }
         return result;
     }
@@ -134,42 +292,73 @@ public class MutualFundNavClient {
         if (key == null || !key.startsWith("INF")) {
             return null;
         }
-        MutualFundNavMark batch = getMarks(List.of(key)).get(key);
-        if (batch != null && batch.nav() > 0) {
-            return batch;
-        }
-        String query = SchemeMfDisplayNames.searchQueryFromBrokerDescription(brokerDescription);
-        if (query == null || query.isBlank()) {
-            return null;
-        }
-        MutualFundNavMark searched = searchFirst(query);
-        if (searched == null || searched.nav() <= 0) {
-            return null;
-        }
-        MutualFundNavMark bridged = new MutualFundNavMark(
-                key,
-                searched.schemeName(),
-                searched.nav(),
-                searched.previousNav(),
-                searched.navDate());
-        markByIsin.put(key, bridged);
-        return bridged;
+        Map<String, String> single = new LinkedHashMap<>();
+        single.put(key, brokerDescription);
+        return resolveMarks(single).get(key);
     }
 
-    private MutualFundNavMark searchFirst(String query) {
+    private Map<String, MutualFundNavMark> executeSearchQueries(Collection<String> queries) {
+        if (queries.size() == 1) {
+            String query = queries.iterator().next();
+            MutualFundNavMark mark = resolveSearchQuery(query);
+            return mark != null ? Map.of(query, mark) : Map.of();
+        }
+        Map<String, CompletableFuture<MutualFundNavMark>> futures = new LinkedHashMap<>();
+        for (String query : queries) {
+            futures.put(query, CompletableFuture.supplyAsync(() -> resolveSearchQuery(query), getSearchExecutor()));
+        }
+        Map<String, MutualFundNavMark> results = new HashMap<>();
+        for (Map.Entry<String, CompletableFuture<MutualFundNavMark>> entry : futures.entrySet()) {
+            MutualFundNavMark mark = entry.getValue().join();
+            if (mark != null && mark.nav() > 0) {
+                results.put(entry.getKey(), mark);
+            }
+        }
+        return results;
+    }
+
+    private MutualFundNavMark resolveSearchQuery(String query) {
+        MutualFundNavMark cached = searchHitByQuery.getIfPresent(query);
+        if (cached != null && cached.nav() > 0) {
+            return cached;
+        }
+        if (missedSearchQueries.getIfPresent(query) != null) {
+            return null;
+        }
+        SearchFetchResult res = shareInFlight(inFlightSearches, query, () -> searchFirst(query));
+        if (res.mark() != null && res.mark().nav() > 0) {
+            searchHitByQuery.put(query, res.mark());
+            return res.mark();
+        }
+        if (res.succeeded()) {
+            missedSearchQueries.put(query, Boolean.TRUE);
+        }
+        return null;
+    }
+
+    private static MutualFundNavMark bridgeMark(String isin, MutualFundNavMark source) {
+        return new MutualFundNavMark(
+                isin,
+                source.schemeName(),
+                source.nav(),
+                source.previousNav(),
+                source.navDate());
+    }
+
+    private SearchFetchResult searchFirst(String query) {
         String base = trimSlash(catalogBaseUrl);
         if (base == null || base.isBlank() || query == null || query.isBlank()) {
-            return null;
+            return new SearchFetchResult(null, false);
         }
         try {
             String encoded = URLEncoder.encode(query, StandardCharsets.UTF_8);
             URI uri = URI.create(base + "/v1/mutual-fund/search?q=" + encoded + "&limit=5");
             ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
                     uri, HttpMethod.GET, new HttpEntity<>(jsonAcceptHeaders()), MAP_TYPE);
-            return parseSearchFirst(response.getBody());
+            return new SearchFetchResult(parseSearchFirst(response.getBody()), true);
         } catch (Exception e) {
             log.warn("MF catalog search failed q={} err={}", query, e.getMessage());
-            return null;
+            return new SearchFetchResult(null, false);
         }
     }
 
@@ -206,19 +395,25 @@ public class MutualFundNavClient {
         return headers;
     }
 
-    private Map<String, MutualFundNavMark> fetchAllChunks(List<String> isins) {
+    private BatchFetchResult fetchAllChunks(List<String> isins) {
         Map<String, MutualFundNavMark> out = new HashMap<>();
-        for (int i = 0; i < isins.size(); i += maxBatch) {
-            List<String> chunk = isins.subList(i, Math.min(i + maxBatch, isins.size()));
-            out.putAll(fetchBatch(chunk));
+        boolean allSucceeded = true;
+        List<String> sorted = isins.stream().distinct().sorted().toList();
+        for (int i = 0; i < sorted.size(); i += maxBatch) {
+            List<String> chunk = List.copyOf(sorted.subList(i, Math.min(i + maxBatch, sorted.size())));
+            BatchFetchResult chunkRes = shareInFlight(inFlightBatches, chunk, () -> fetchBatch(chunk));
+            out.putAll(chunkRes.marks());
+            if (!chunkRes.succeeded()) {
+                allSucceeded = false;
+            }
         }
-        return out;
+        return new BatchFetchResult(out, allSucceeded);
     }
 
-    private Map<String, MutualFundNavMark> fetchBatch(List<String> isins) {
+    private BatchFetchResult fetchBatch(List<String> isins) {
         String base = trimSlash(catalogBaseUrl);
         if (base == null || base.isBlank()) {
-            return Map.of();
+            return new BatchFetchResult(Map.of(), false);
         }
         try {
             URI uri = URI.create(base + "/v1/mutual-fund/nav/batch");
@@ -228,10 +423,35 @@ public class MutualFundNavClient {
             Map<String, Object> body = Map.of("isins", isins);
             ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
                     uri, HttpMethod.POST, new HttpEntity<>(body, headers), MAP_TYPE);
-            return parseBatchResponse(response.getBody());
+            return new BatchFetchResult(parseBatchResponse(response.getBody()), true);
         } catch (Exception e) {
             log.warn("MF catalog nav batch failed count={} err={}", isins.size(), e.getMessage());
-            return Map.of();
+            return new BatchFetchResult(Map.of(), false);
+        }
+    }
+
+    private static <K, V> V shareInFlight(
+            ConcurrentHashMap<K, CompletableFuture<V>> requests, K key, Supplier<V> lookup) {
+        var pending = new CompletableFuture<V>();
+        var existing = requests.putIfAbsent(key, pending);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error cause) throw cause;
+                throw failure;
+            }
+        }
+        try {
+            V result = lookup.get();
+            requests.remove(key, pending);
+            pending.complete(result);
+            return result;
+        } catch (RuntimeException | Error failure) {
+            requests.remove(key, pending);
+            pending.completeExceptionally(failure);
+            throw failure;
         }
     }
 

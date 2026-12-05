@@ -12,6 +12,8 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -65,6 +67,14 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         });
     }
     
+    @Override
+    public void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds) {
+        if (tradeIds.isEmpty()) return;
+        Query query = Query.query(Criteria.where("portfolioId").is(portfolioId)
+                .and("tradeId").in(tradeIds));
+        mongoTemplate.remove(query, TradeDetailsEntity.class);
+    }
+
     @Override
     @org.springframework.transaction.annotation.Transactional
     public void deleteByPortfolioId(String portfolioId) {
@@ -329,6 +339,12 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         return tradeDetailsRepository.findByUserIdAndPortfolioId(userId, portfolioId).stream()
                 .map(tradeDetailsMapper::toTradeDetails)
                 .collect(Collectors.toList());
+    }
+
+    @Override
+    public Optional<LocalDateTime> findLatestEntryTimestamp(
+            String userId, String portfolioId, List<String> excludedPortfolioIds) {
+        return tradeDetailsRepository.findLatestEntryTimestamp(userId, portfolioId, excludedPortfolioIds);
     }
 
     @Override

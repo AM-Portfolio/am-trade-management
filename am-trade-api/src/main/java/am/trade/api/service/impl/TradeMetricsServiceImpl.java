@@ -158,6 +158,18 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
         
         // Generate time intervals based on the specified interval type
         List<Map.Entry<LocalDate, LocalDate>> intervals = generateTimeIntervals(startDate, endDate, interval);
+        if (intervals.isEmpty()) {
+            return new LinkedHashMap<>();
+        }
+        LocalDate firstBucketStart = intervals.get(0).getKey();
+        LocalDate lastBucketEnd = intervals.get(intervals.size() - 1).getValue();
+        NavigableMap<LocalDate, List<TradeDetails>> datedTrades = tradeDetailsService
+                .findByPortfolioIdInAndEntryInfoTimestampBetween(
+                        portfolioIds, firstBucketStart.atStartOfDay(), lastBucketEnd.atTime(LocalTime.MAX))
+                .stream()
+                .filter(trade -> trade.getTradeDate() != null)
+                .collect(Collectors.groupingBy(TradeDetails::getTradeDate, TreeMap::new, Collectors.toList()));
+        List<TradeDetails> undatedTrades = findUndatedTrades(portfolioIds);
         
         // Calculate metrics for each interval
         Map<String, List<MetricsResponse>> trends = new LinkedHashMap<>();
@@ -172,7 +184,10 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
                     .metricTypes(metricTypes)
                     .build();
             
-            MetricsResponse intervalMetrics = getMetrics(filterRequest);
+            List<TradeDetails> intervalTrades = new ArrayList<>();
+            datedTrades.subMap(intervalStart, true, intervalEnd, true).values().forEach(intervalTrades::addAll);
+            appendUndatedTrades(intervalTrades, undatedTrades);
+            MetricsResponse intervalMetrics = buildMetricsResponse(applyAdditionalFilters(intervalTrades, filterRequest), filterRequest);
             
             // Format the interval label based on interval type
             String intervalLabel = formatIntervalLabel(intervalStart, intervalEnd, interval);
@@ -337,34 +352,32 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
         // Broker "Imported Holding" rows often lack an entry timestamp, which emptied Analysis
         // (totalTradesCount=0) even though Holdings still listed the same positions.
         // Include those rows; session bucketing already tracks skippedMissingEntryCount.
-        List<TradeDetails> allForPortfolios =
-                tradeDetailsService.findByPortfolioIdIn(filterRequest.getPortfolioIds());
-        if (allForPortfolios == null || allForPortfolios.isEmpty()) {
-            return trades;
-        }
+        appendUndatedTrades(trades, findUndatedTrades(filterRequest.getPortfolioIds()));
+        return trades;
+    }
 
+    private List<TradeDetails> findUndatedTrades(List<String> portfolioIds) {
+        List<TradeDetails> trades = tradeDetailsService.findByPortfolioIdIn(portfolioIds);
+        return trades == null ? List.of() : trades.stream()
+                .filter(trade -> trade.getTradeDate() == null)
+                .toList();
+    }
+
+    private void appendUndatedTrades(List<TradeDetails> trades, List<TradeDetails> undatedTrades) {
+        if (undatedTrades.isEmpty()) {
+            return;
+        }
         Set<String> seenIds = trades.stream()
                 .map(TradeDetails::getTradeId)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toCollection(HashSet::new));
 
-        for (TradeDetails trade : allForPortfolios) {
+        for (TradeDetails trade : undatedTrades) {
             String tradeId = trade.getTradeId();
-            if (tradeId != null && seenIds.contains(tradeId)) {
-                continue;
-            }
-            LocalDateTime entryTs = trade.getEntryInfo() != null
-                    ? trade.getEntryInfo().getTimestamp()
-                    : null;
-            if (entryTs == null) {
+            if (tradeId == null || seenIds.add(tradeId)) {
                 trades.add(trade);
-                if (tradeId != null) {
-                    seenIds.add(tradeId);
-                }
             }
         }
-
-        return trades;
     }
     
     private List<TradeDetails> applyAdditionalFilters(List<TradeDetails> trades, MetricsFilterRequest filterRequest) {

@@ -1,9 +1,11 @@
 package am.trade.api.service.impl;
 
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
 import am.trade.common.models.TradeSummary;
+import am.trade.common.models.market.MarketDataResponse;
 import am.trade.models.enums.TradeStatus;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
@@ -13,27 +15,37 @@ import am.trade.api.client.MarketDataApiClient;
 import am.trade.api.client.MutualFundNavClient;
 import am.trade.api.client.MutualFundNavMark;
 import am.trade.common.models.InstrumentInfo;
+import am.trade.common.util.NseMarketCalendar;
 import am.trade.common.util.SchemeMfDisplayNames;
 import am.trade.common.util.SchemeMfInstrumentClassifier;
 import am.trade.common.util.ValidationUtils;
 
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.CacheManager;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.Month;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import am.trade.common.logger.AppLogger;
@@ -43,6 +55,13 @@ import am.trade.persistence.entity.TradeDetailsEntity;
 import am.trade.persistence.mapper.TradeDetailsMapper;
 import java.util.Optional;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Implementation of TradeManagementService that provides calendar-based trade
@@ -54,6 +73,68 @@ import java.util.ArrayList;
 public class TradeManagementServiceImpl implements TradeManagementService {
 
     private static final int DECIMAL_SCALE = 4;
+    private static final ZoneId MARKET_ZONE = NseMarketCalendar.MARKET_ZONE;
+    private static final int HISTORICAL_CLOSE_CONCURRENCY = 6;
+    private final AtomicInteger histThreadSeq = new AtomicInteger(1);
+    private final Object executorLock = new Object();
+    private volatile Executor historicalCloseExecutor;
+    private volatile ExecutorService fallbackHistoricalExecutor;
+    private Clock clock = Clock.systemUTC();
+
+    @Value("${am.trade.market-data.nse-holidays:}")
+    private String nseHolidaysCsv = "";
+
+    @Autowired(required = false)
+    @Qualifier("tradeHistoricalCloseExecutor")
+    public void setHistoricalCloseExecutor(Executor historicalCloseExecutor) {
+        this.historicalCloseExecutor = historicalCloseExecutor;
+    }
+
+    void setClock(Clock clock) {
+        this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    void setNseHolidaysCsv(String nseHolidaysCsv) {
+        this.nseHolidaysCsv = nseHolidaysCsv != null ? nseHolidaysCsv : "";
+    }
+
+    LocalDate resolvePreviousTradingDate(LocalDate today) {
+        return NseMarketCalendar.previousTradingDay(today, NseMarketCalendar.parseHolidays(nseHolidaysCsv));
+    }
+
+    private Executor getHistoricalCloseExecutor() {
+        Executor configured = this.historicalCloseExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        ExecutorService existing = this.fallbackHistoricalExecutor;
+        if (existing != null && !existing.isShutdown()) {
+            return existing;
+        }
+        synchronized (executorLock) {
+            if (fallbackHistoricalExecutor == null || fallbackHistoricalExecutor.isShutdown()) {
+                fallbackHistoricalExecutor = Executors.newFixedThreadPool(
+                        HISTORICAL_CLOSE_CONCURRENCY,
+                        r -> {
+                            Thread t = new Thread(r, "trade-hist-close-" + histThreadSeq.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+            }
+            return fallbackHistoricalExecutor;
+        }
+    }
+
+    @PreDestroy
+    void shutdownFallbackExecutor() {
+        ExecutorService pool = this.fallbackHistoricalExecutor;
+        if (pool != null) {
+            pool.shutdown();
+        }
+    }
+
+    private record EquityPrice(TradeDetails trade, String symbol, BigDecimal currentPrice,
+                               Double previousClose, LocalDate importDate, boolean absurdEntry) {}
 
     private static BigDecimal resolveEntryUnitCost(TradeDetails trade, BigDecimal quantity) {
         var entry = trade.getEntryInfo();
@@ -88,6 +169,22 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     private final am.trade.services.service.PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
     private final MutualFundNavClient mutualFundNavClient;
     private final CacheManager cacheManager;
+
+    @Override
+    public Optional<CalendarLatestActivity> getLatestCalendarActivity(String portfolioId) {
+        String userId = com.am.security.context.UserContext.getUserIdOrThrow();
+        String scopedPortfolio = StringUtils.hasText(portfolioId) ? portfolioId : null;
+        List<String> paperPortfolioIds = scopedPortfolio == null
+                ? portfolioRepository.findByOwnerId(userId).stream()
+                        .filter(portfolio -> "PAPER".equalsIgnoreCase(portfolio.getKind()))
+                        .map(PortfolioEntity::getPortfolioId)
+                        .toList()
+                : List.of();
+
+        return tradeDetailsService.findLatestEntryTimestamp(userId, scopedPortfolio, paperPortfolioIds)
+                .map(LocalDateTime::toLocalDate)
+                .map(date -> new CalendarLatestActivity(date, date.getYear(), date.getMonthValue()));
+    }
 
     @Override
     public Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId) {
@@ -179,7 +276,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             healOrphanedImportedTrades(portfolioId, userId);
             trades = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId);
         }
-        enrichWithLivePrices(trades);
+        enrichWithLivePrices(trades, true);
         return trades;
     }
 
@@ -200,12 +297,13 @@ public class TradeManagementServiceImpl implements TradeManagementService {
      * Holdings queries filter by userId+portfolioId, so those rows look missing.
      * Only heal when the authenticated user owns the portfolio.
      */
-    private void healOrphanedImportedTrades(String portfolioId, String userId) {
+    private boolean healOrphanedImportedTrades(String portfolioId, String userId) {
         Optional<PortfolioEntity> portfolio = portfolioRepository.findByPortfolioId(portfolioId);
         if (portfolio.isEmpty() || !userId.equals(portfolio.get().getOwnerId())) {
-            return;
+            return false;
         }
         tradeDetailsService.backfillMissingUserId(portfolioId, userId);
+        return true;
     }
 
     @Override
@@ -276,6 +374,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         Page<TradeDetails> page;
         if (cleanSymbols.isEmpty()) {
             page = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId, effectivePageable);
+            if (effectivePageable.getPageNumber() == 0 && page.getTotalElements() == 0
+                    && healOrphanedImportedTrades(portfolioId, userId)) {
+                page = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId, effectivePageable);
+            }
         } else {
             page = tradeDetailsService.findModelsByUserIdAndPortfolioIdAndSymbolInIgnoreCase(userId, portfolioId, cleanSymbols, effectivePageable);
         }
@@ -317,9 +419,18 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
     
     private void enrichWithLivePrices(List<TradeDetails> trades) {
+        enrichWithLivePrices(trades, false);
+    }
+
+    private void enrichWithLivePrices(List<TradeDetails> trades, boolean completePortfolio) {
         if (trades == null || trades.isEmpty()) {
             return;
         }
+        long startNs = System.nanoTime();
+        long resolveMs = 0;
+        long mfMs = 0;
+        long quotesMs = 0;
+        long histMs = 0;
 
         Map<String, String> symbolBefore = new java.util.HashMap<>();
         for (TradeDetails trade : trades) {
@@ -329,6 +440,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
 
         // ISIN + SYMBOL/NAME canonicalize for every open/closed trade on the read path.
+        long resolveStartNs = System.nanoTime();
         try {
             if (portfolioSyncInstrumentResolver != null) {
                 portfolioSyncInstrumentResolver.resolveForSync(trades);
@@ -336,6 +448,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         } catch (Exception e) {
             log.warn("Symbol resolve during enrich failed: {}", e.getMessage());
         }
+        resolveMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - resolveStartNs);
 
         List<TradeDetails> toPersist = trades.stream()
                 .filter(t -> t != null && t.getTradeId() != null)
@@ -363,7 +476,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
 
         // Scheme MF: EOD NAV + schemeName from am-parser (not equity LTP).
+        long mfStartNs = System.nanoTime();
         List<TradeDetails> mfEnriched = enrichSchemeMfFromCatalog(openTrades);
+        mfMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs);
 
         List<String> symbols = openTrades.stream()
                 .filter(t -> !mfEnriched.contains(t))
@@ -375,46 +490,46 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 .collect(Collectors.toList());
 
         if (symbols.isEmpty()) {
-            if (!mfEnriched.isEmpty()) {
+            if (completePortfolio && !mfEnriched.isEmpty()) {
                 refreshPortfolioTotalValues(openTrades);
             }
+            log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols=0 resolveMs={} mfMs={} quotesMs=0 histMs=0 totalMs={}",
+                    trades.size(), openTrades.size(), mfEnriched.size(), resolveMs, mfMs,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
             return;
         }
 
         try {
-            Map<String, am.trade.common.models.market.MarketDataResponse> quotes =
-                    marketDataApiClient.getQuotes(symbols);
+            long quotesStartNs = System.nanoTime();
+            Map<String, MarketDataResponse> quotes = marketDataApiClient.getQuotes(symbols);
+            quotesMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - quotesStartNs);
             log.info("[enrichWithLivePrices] Live quotes received from API for {} symbols",
                     quotes != null ? quotes.size() : 0);
 
             if (quotes == null || quotes.isEmpty()) {
-                if (!mfEnriched.isEmpty()) {
+                if (completePortfolio && !mfEnriched.isEmpty()) {
                     refreshPortfolioTotalValues(openTrades);
                 }
+                log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs=0 totalMs={}",
+                        trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
                 return;
             }
 
             List<TradeDetails> healZeroCost = new ArrayList<>();
-            Map<String, Double> previousCloseCache = new HashMap<>();
-            openTrades.forEach(trade -> {
-                if (mfEnriched.contains(trade)) {
-                    return;
-                }
-                String cleanSymbol = trade.getSymbol() != null ? trade.getSymbol().trim() : null;
-                if (cleanSymbol != null && cleanSymbol.contains(":")) {
-                    cleanSymbol = cleanSymbol.substring(cleanSymbol.lastIndexOf(":") + 1);
-                }
-                am.trade.common.models.market.MarketDataResponse quote =
-                        cleanSymbol != null ? quotes.get(cleanSymbol) : null;
-                if (quote == null && trade.getSymbol() != null) {
-                    quote = quotes.get(trade.getSymbol().trim());
-                }
-                Double price = quote != null ? quote.getLastPrice() : null;
-                // Market-data often returns 0.0 for unknown tickers — treat as miss.
-                if (price == null || price <= 0) {
-                    return;
-                }
-                trade.setCurrentPrice(BigDecimal.valueOf(price));
+            LocalDate previousDate = resolvePreviousTradingDate(LocalDate.now(clock.withZone(MARKET_ZONE)));
+            List<EquityPrice> equityPrices = openTrades.stream()
+                    .filter(trade -> !mfEnriched.contains(trade))
+                    .map(trade -> resolveEquityPrice(trade, quotes))
+                    .filter(java.util.Objects::nonNull)
+                    .toList();
+            long histStartNs = System.nanoTime();
+            Map<LocalDate, Map<String, Double>> historicalCloses = fetchHistoricalCloses(equityPrices, previousDate);
+            histMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - histStartNs);
+            equityPrices.forEach(pricing -> {
+                TradeDetails trade = pricing.trade();
+                String cleanSymbol = pricing.symbol();
+                trade.setCurrentPrice(pricing.currentPrice());
 
                 if (trade.getTradePositionType() == null) {
                     trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
@@ -451,39 +566,14 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 // Detect scale/statement errors (e.g. BSE ₹36.81 vs LTP ₹3665 ≈ 100×).
                 // Do not clear yet — only drop entry when an import-mark fallback exists so
                 // real multi-baggers without a mark keep their cost basis.
-                boolean absurdEntryVsLtp = false;
-                if (rawEntry != null && rawEntry.compareTo(BigDecimal.ZERO) > 0
-                        && currentPrc != null && currentPrc.compareTo(BigDecimal.ZERO) > 0) {
-                    BigDecimal ratio = currentPrc.divide(rawEntry, DECIMAL_SCALE, ROUNDING_MODE);
-                    absurdEntryVsLtp = ratio.compareTo(ABSURD_ENTRY_RATIO_HIGH) > 0
-                            || ratio.compareTo(ABSURD_ENTRY_RATIO_LOW) < 0;
-                    if (absurdEntryVsLtp) {
-                        log.warn(
-                                "Absurd entry {} vs LTP {} for {} (ratio={}) — will clear only if import mark available",
-                                rawEntry, currentPrc, cleanSymbol, ratio);
+                if (pricing.importDate() != null) {
+                    Double histClose = historicalCloses.getOrDefault(pricing.importDate(), Map.of()).get(cleanSymbol);
+                    if (histClose != null && histClose > 0) {
+                        trade.setImportMarkPrice(BigDecimal.valueOf(histClose));
+                        healed = true;
                     }
                 }
-                boolean missingOrAbsurdCost = trade.getEntryInfo() == null
-                        || trade.getEntryInfo().getPrice() == null
-                        || trade.getEntryInfo().getPrice().compareTo(BigDecimal.ZERO) <= 0
-                        || absurdEntryVsLtp;
-                // Durable import-mark backfill from hist close on entry/asOf date (not live LTP).
-                // Also fetch when entry looks absurd so we have a fallback before clearing it.
-                if ((trade.getImportMarkPrice() == null
-                        || trade.getImportMarkPrice().compareTo(BigDecimal.ZERO) <= 0)
-                        && missingOrAbsurdCost) {
-                    LocalDate asOf = trade.getEntryInfo() != null && trade.getEntryInfo().getTimestamp() != null
-                            ? trade.getEntryInfo().getTimestamp().toLocalDate()
-                            : null;
-                    if (asOf != null && cleanSymbol != null) {
-                        Double histClose = marketDataApiClient.getCloseOnOrBefore(cleanSymbol, asOf);
-                        if (histClose != null && histClose > 0) {
-                            trade.setImportMarkPrice(BigDecimal.valueOf(histClose));
-                            healed = true;
-                        }
-                    }
-                }
-                if (absurdEntryVsLtp) {
+                if (pricing.absurdEntry()) {
                     BigDecimal mark = trade.getImportMarkPrice();
                     boolean hasMarkFallback = mark != null && mark.compareTo(BigDecimal.ZERO) > 0;
                     if (hasMarkFallback) {
@@ -510,9 +600,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 // 1D P&L — same formula as Portfolio (LTP − previousClose) × qty.
                 // Live OHLC often omits/collapses previousClose; hist close is Trade's
                 // equivalent of Portfolio's Mongo previousClose fallback.
-                Double previousClose = resolvePreviousCloseForDayPnl(
-                        quote, cleanSymbol, currentPrc, previousCloseCache);
-                if (previousClose != null && previousClose > 0) {
+                Double previousClose = pricing.previousClose();
+                if (!isUsablePrior(previousClose, currentPrc)) {
+                    previousClose = historicalCloses.getOrDefault(previousDate, Map.of()).get(cleanSymbol);
+                }
+                if (isUsablePrior(previousClose, currentPrc)) {
                     BigDecimal prev = BigDecimal.valueOf(previousClose);
                     BigDecimal dayPerUnit = currentPrc.subtract(prev);
                     if (am.trade.models.enums.TradePositionType.SHORT.equals(trade.getTradePositionType())) {
@@ -562,7 +654,12 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             // Persist portfolio card totalValue from live/import marks (LTP itself stays in-memory).
-            refreshPortfolioTotalValues(openTrades);
+            if (completePortfolio) {
+                refreshPortfolioTotalValues(openTrades);
+            }
+            log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs={} totalMs={}",
+                    trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs, histMs,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
         } catch (Exception e) {
             log.error("Error enriching trades with live prices", e);
         }
@@ -597,6 +694,36 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             return List.of();
         }
 
+        Map<String, String> mfQueriesByIsin = new LinkedHashMap<>();
+        for (TradeDetails trade : mfTrades) {
+            String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
+            String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(trade.getSymbol(), isin);
+            if (key == null && SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
+                key = isin.trim().toUpperCase();
+            }
+            if (key == null) {
+                continue;
+            }
+            String brokerDesc = SchemeMfInstrumentClassifier.usableSchemeMfBrokerDescription(
+                    trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null,
+                    key);
+            if (brokerDesc != null || !mfQueriesByIsin.containsKey(key)) {
+                mfQueriesByIsin.putIfAbsent(key, brokerDesc);
+                if (brokerDesc != null && mfQueriesByIsin.get(key) == null) {
+                    mfQueriesByIsin.put(key, brokerDesc);
+                }
+            }
+        }
+        Map<String, MutualFundNavMark> marksByIsin = Map.of();
+        if (!mfQueriesByIsin.isEmpty()) {
+            try {
+                Map<String, MutualFundNavMark> resolved = mutualFundNavClient.resolveMarks(mfQueriesByIsin);
+                marksByIsin = resolved != null ? resolved : Map.of();
+            } catch (Exception e) {
+                log.warn("MF catalog batch resolve failed count={}: {}", mfQueriesByIsin.size(), e.getMessage());
+            }
+        }
+
         List<TradeDetails> enriched = new ArrayList<>();
         List<TradeDetails> toPersist = new ArrayList<>();
         for (TradeDetails trade : mfTrades) {
@@ -611,13 +738,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             String brokerDesc = SchemeMfInstrumentClassifier.usableSchemeMfBrokerDescription(
                     trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null,
                     key);
-            MutualFundNavMark mark;
-            try {
-                mark = mutualFundNavClient.resolveMark(key, brokerDesc);
-            } catch (Exception e) {
-                log.warn("MF catalog resolve failed isin={}: {}", key, e.getMessage());
-                mark = null;
-            }
+            MutualFundNavMark mark = marksByIsin.get(key);
 
             boolean changed = false;
             InstrumentInfo info = trade.getInstrumentInfo();
@@ -728,39 +849,87 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         return enriched;
     }
 
-    /**
-     * Prefer quote previousClose; if missing/collapsed, hist close on/before yesterday (IST).
-     * Rejects a prior that equals LTP (same collapsed-after-hours guard as Portfolio).
-     */
-    private Double resolvePreviousCloseForDayPnl(
-            am.trade.common.models.market.MarketDataResponse quote,
-            String cleanSymbol,
-            BigDecimal lastPrice,
-            Map<String, Double> cache) {
-        Double previousClose = quote != null ? quote.resolvePreviousClose() : null;
-        if (isUsablePrior(previousClose, lastPrice)) {
-            return previousClose;
+    private EquityPrice resolveEquityPrice(TradeDetails trade, Map<String, MarketDataResponse> quotes) {
+        String rawSymbol = trade.getSymbol().trim();
+        String symbol = rawSymbol.substring(rawSymbol.lastIndexOf(':') + 1);
+        MarketDataResponse quote = quotes.get(symbol);
+        if (quote == null) {
+            quote = quotes.get(symbol.toUpperCase(java.util.Locale.ROOT));
         }
-        if (cleanSymbol == null || cleanSymbol.isBlank()) {
+        if (quote == null) {
+            quote = quotes.get(rawSymbol);
+        }
+        Double price = quote == null ? null : quote.getLastPrice();
+        if (price == null || !Double.isFinite(price) || price <= 0) {
             return null;
         }
-        if (cache.containsKey(cleanSymbol)) {
-            return cache.get(cleanSymbol);
+        BigDecimal currentPrice = BigDecimal.valueOf(price);
+        var entry = trade.getEntryInfo();
+        BigDecimal entryPrice = entry == null ? null : entry.getPrice();
+        boolean absurdEntry = false;
+        if (entryPrice != null && entryPrice.signum() > 0) {
+            BigDecimal ratio = currentPrice.divide(entryPrice, DECIMAL_SCALE, ROUNDING_MODE);
+            absurdEntry = ratio.compareTo(ABSURD_ENTRY_RATIO_HIGH) > 0
+                    || ratio.compareTo(ABSURD_ENTRY_RATIO_LOW) < 0;
         }
-        LocalDate asOf = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1);
-        Double hist = null;
-        try {
-            hist = marketDataApiClient.getCloseOnOrBefore(cleanSymbol, asOf);
-        } catch (Exception e) {
-            log.warn("Hist previousClose fallback failed for {}: {}", cleanSymbol, e.getMessage());
+        BigDecimal importMark = trade.getImportMarkPrice();
+        LocalDate importDate = null;
+        if (entry != null && entry.getTimestamp() != null
+                && (importMark == null || importMark.signum() <= 0)
+                && (entryPrice == null || entryPrice.signum() <= 0 || absurdEntry)) {
+            importDate = entry.getTimestamp().toLocalDate();
         }
-        Double resolved = isUsablePrior(hist, lastPrice) ? hist : null;
-        cache.put(cleanSymbol, resolved);
-        return resolved;
+        return new EquityPrice(trade, symbol, currentPrice, quote.resolvePreviousClose(), importDate, absurdEntry);
+    }
+
+    private Map<LocalDate, Map<String, Double>> fetchHistoricalCloses(List<EquityPrice> prices, LocalDate previousDate) {
+        Map<LocalDate, Set<String>> symbolsByDate = new LinkedHashMap<>();
+        for (EquityPrice price : prices) {
+            var entry = price.trade().getEntryInfo();
+            if (price.symbol().isBlank() || entry == null || entry.getQuantity() == null || entry.getQuantity() <= 0) {
+                continue;
+            }
+            if (price.importDate() != null) {
+                symbolsByDate.computeIfAbsent(price.importDate(), date -> new LinkedHashSet<>()).add(price.symbol());
+            }
+            if (!isUsablePrior(price.previousClose(), price.currentPrice())) {
+                symbolsByDate.computeIfAbsent(previousDate, date -> new LinkedHashSet<>()).add(price.symbol());
+            }
+        }
+        if (symbolsByDate.isEmpty()) {
+            return Map.of();
+        }
+        if (symbolsByDate.size() == 1) {
+            Map<LocalDate, Map<String, Double>> closes = new HashMap<>();
+            symbolsByDate.forEach((date, symbols) ->
+                    closes.put(date, marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date)));
+            return closes;
+        }
+        // Preserve caller JWT on worker threads so MarketDataApiClient forwards user auth.
+        String authToken = com.am.security.context.UserContext.getToken();
+        Map<LocalDate, Map<String, Double>> closes = new ConcurrentHashMap<>();
+        List<CompletableFuture<Void>> futures = new ArrayList<>(symbolsByDate.size());
+        symbolsByDate.forEach((date, symbols) -> futures.add(CompletableFuture.runAsync(() -> {
+            if (authToken != null && !authToken.isBlank()) {
+                com.am.security.context.UserContext.setToken(authToken);
+            }
+            try {
+                Map<String, Double> bySymbol = marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date);
+                if (bySymbol != null) {
+                    closes.put(date, bySymbol);
+                }
+            } finally {
+                if (authToken != null && !authToken.isBlank()) {
+                    com.am.security.context.UserContext.clear();
+                }
+            }
+        }, getHistoricalCloseExecutor())));
+        futures.forEach(CompletableFuture::join);
+        return closes;
     }
 
     private static boolean isUsablePrior(Double prior, BigDecimal lastPrice) {
-        if (prior == null || prior <= 0) {
+        if (prior == null || !Double.isFinite(prior) || prior <= 0) {
             return false;
         }
         if (lastPrice == null) {

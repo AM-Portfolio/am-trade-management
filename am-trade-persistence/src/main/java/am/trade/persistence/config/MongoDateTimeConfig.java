@@ -1,20 +1,28 @@
 package am.trade.persistence.config;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
+import org.bson.Document;
 import org.springframework.lang.NonNull;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.convert.converter.Converter;
+import org.springframework.data.convert.PropertyValueConverter;
+import org.springframework.data.mongodb.core.convert.MongoConversionContext;
 import org.springframework.data.mongodb.core.convert.MongoCustomConversions;
 
+import am.trade.common.models.TradeDistributionMetrics;
+import am.trade.models.enums.AssetClass;
 import am.trade.models.enums.EntryPsychology;
 import am.trade.models.enums.ExitPsychology;
 import am.trade.models.enums.FundamentalEntryReason;
@@ -182,6 +190,35 @@ public class MongoDateTimeConfig {
         converters.add(new MapToEntryPsychologyConverter());
         converters.add(new MapToExitPsychologyConverter());
         converters.add(new MapToTradeBehaviorPatternConverter());
-        return new MongoCustomConversions(converters);
+        return MongoCustomConversions.create(config -> {
+            config.registerConverters(converters);
+            config.configurePropertyConversions(properties -> {
+                properties.registerConverter(TradeDistributionMetrics.class, "tradeCountByAssetClass",
+                        new AssetClassMapConverter<>(value -> Integer.valueOf(value.toString())));
+                AssetClassMapConverter<BigDecimal> decimalMap =
+                        new AssetClassMapConverter<>(value -> new BigDecimal(value.toString()));
+                properties.registerConverter(TradeDistributionMetrics.class, "profitByAssetClass", decimalMap);
+                properties.registerConverter(TradeDistributionMetrics.class, "winRateByAssetClass", decimalMap);
+            });
+        });
+    }
+
+    private record AssetClassMapConverter<T>(Function<Object, T> readValue)
+            implements PropertyValueConverter<Map<AssetClass, T>, Document, MongoConversionContext> {
+        @Override
+        public Map<AssetClass, T> read(Document source, MongoConversionContext context) {
+            Map<AssetClass, T> values = new LinkedHashMap<>();
+            source.forEach((code, value) -> values.put(AssetClass.fromCode(code, null),
+                    value == null ? null : readValue.apply(value)));
+            return values;
+        }
+
+        @Override
+        public Document write(Map<AssetClass, T> source, MongoConversionContext context) {
+            Document document = new Document();
+            source.forEach((assetClass, value) -> document.put(assetClass.getCode(),
+                    value == null ? null : context.write(value)));
+            return document;
+        }
     }
 }

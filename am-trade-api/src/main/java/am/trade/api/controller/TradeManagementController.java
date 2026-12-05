@@ -1,6 +1,7 @@
 package am.trade.api.controller;
 
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.api.service.TradeManagementService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -33,6 +34,19 @@ import java.util.Map;
 public class TradeManagementController {
 
     private final TradeManagementService tradeManagementService;
+
+    @Operation(summary = "Get the latest trade date for opening the calendar")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Latest activity found"),
+            @ApiResponse(responseCode = "204", description = "No dated trades in scope")
+    })
+    @GetMapping("/calendar/latest-activity")
+    public ResponseEntity<CalendarLatestActivity> getLatestCalendarActivity(
+            @RequestParam(required = false) String portfolioId) {
+        return tradeManagementService.getLatestCalendarActivity(portfolioId)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.noContent().build());
+    }
 
     /**
      * Get trade details for a specific day
