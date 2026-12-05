@@ -2,12 +2,13 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 import httpx
+from pymongo import ReturnDocument
 from am_platform_common import APIException, BadRequestError, NotFoundError
 from am_oms.clients import Clients
 from am_oms.matcher import limit_touchable, stop_touchable
 from am_oms.paper_execution import PaperExecutionEngine
 from am_oms.schemas import (
-    InstrumentType, OrderCreateRequest, OrderResponse, OrderSide, OrderStatus, OrderType,
+    InstrumentType, OrderCreateRequest, OrderPatchRequest, OrderResponse, OrderSide, OrderStatus, OrderType,
     PositionListResponse, PositionResponse, PrefsResponse, Venue, WalletCreateRequest, WalletKind,
     WalletListResponse, WalletResponse, WalletSnapshot, money, now, uid,
 )
@@ -161,6 +162,75 @@ class Oms:
         if d.get("filledQuantity") is None:
             d["filledQuantity"] = money(0)
         return _order(d, w)
+
+    async def patch_order(self, owner: str, order_id: str, req: OrderPatchRequest) -> OrderResponse:
+        """Atomically edit an ACCEPTED working order using updatedAt CAS and idempotencyKey."""
+        if not req.idempotencyKey or not req.idempotencyKey.strip():
+            raise APIException("idempotencyKey is required", error_code="INVALID_EDIT", status_code=422)
+        if req.limitPrice is None and req.quantity is None:
+            raise APIException("At least one editable field (limitPrice or quantity) is required", error_code="INVALID_EDIT", status_code=422)
+
+        d = await self.db.orders.find_one({"orderId": order_id})
+        if not d:
+            raise NotFoundError("Order not found", error_code="NOT_FOUND")
+        if d.get("ownerId") != owner or d.get("walletId") != req.walletId:
+            raise APIException("Order does not belong to owner or wallet", error_code="FORBIDDEN", status_code=403)
+
+        # Idempotency check on (ownerId, idempotencyKey)
+        existing_idem = await self.db.orders.find_one({"ownerId": owner, "editIdempotencyKey": req.idempotencyKey})
+        if existing_idem:
+            if (
+                existing_idem.get("orderId") == order_id
+                and existing_idem.get("walletId") == req.walletId
+                and (req.limitPrice is None or str(existing_idem.get("limitPrice")) == str(money(req.limitPrice)))
+                and (req.quantity is None or str(existing_idem.get("quantity")) == str(money(req.quantity)))
+            ):
+                w = await self._wallet(owner, req.walletId)
+                return _order(existing_idem, w)
+            raise APIException("Idempotency key reused with different payload", error_code="IDEMPOTENCY_CONFLICT", status_code=409)
+
+        if _enum(d.get("status")) != OrderStatus.ACCEPTED.value:
+            raise APIException("Only ACCEPTED orders can be edited", error_code="ORDER_NOT_EDITABLE", status_code=409)
+
+        updates: dict = {}
+        if req.limitPrice is not None:
+            try:
+                lp = money(req.limitPrice)
+            except Exception:
+                raise APIException("Invalid limitPrice", error_code="INVALID_PRICE", status_code=422)
+            if lp <= 0:
+                raise APIException("limitPrice must be positive", error_code="INVALID_PRICE", status_code=422)
+            updates["limitPrice"] = lp
+
+        if req.quantity is not None:
+            try:
+                qty = money(req.quantity)
+            except Exception:
+                raise APIException("Invalid quantity", error_code="INVALID_QUANTITY", status_code=422)
+            if qty <= 0 or qty != int(qty):
+                raise APIException("quantity must be a positive integer", error_code="INVALID_QUANTITY", status_code=422)
+            updates["quantity"] = qty
+
+        new_ts = now()
+        updates["updatedAt"] = new_ts
+        updates["editIdempotencyKey"] = req.idempotencyKey
+
+        updated = await self.db.orders.find_one_and_update(
+            {
+                "orderId": order_id,
+                "ownerId": owner,
+                "walletId": req.walletId,
+                "status": OrderStatus.ACCEPTED.value,
+                "updatedAt": req.updatedAt,
+            },
+            {"$set": updates},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            raise APIException("Order modified concurrently or no longer ACCEPTED", error_code="CONFLICT", status_code=409)
+
+        w = await self._wallet(owner, req.walletId)
+        return _order(updated, w)
 
     async def cancel_all_orders(self, owner: str, wallet_id: str) -> int:
         await self._wallet(owner, wallet_id)

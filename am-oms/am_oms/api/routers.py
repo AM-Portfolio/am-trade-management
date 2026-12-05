@@ -9,6 +9,8 @@ from am_oms.schemas import (
     CancelAllResponse,
     OrderCreateRequest,
     OrderListResponse,
+    OrderPatchRequest,
+    OrderResponse,
     PrefsResponse,
     PrefsUpdateRequest,
     WalletCreateRequest,
@@ -95,6 +97,16 @@ async def get_order(order_id: str, ctx: AuthContext = Depends(require_auth_conte
 @orders.post("/{order_id}/cancel")
 async def cancel_order(order_id: str, ctx: AuthContext = Depends(require_auth_context()), oms: Oms = Depends(get_oms)):
     return APIResponse(data=await oms.cancel_order(ctx.subject, order_id))
+
+
+@orders.patch("/{order_id}", response_model=APIResponse[OrderResponse])
+async def patch_order(
+    order_id: str,
+    req: OrderPatchRequest,
+    ctx: AuthContext = Depends(require_auth_context()),
+    oms: Oms = Depends(get_oms),
+):
+    return APIResponse(data=await oms.patch_order(ctx.subject, order_id, req))
 
 
 @orders.post("/{order_id}/replace")
