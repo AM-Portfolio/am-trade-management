@@ -227,6 +227,11 @@ class TradeManagementServiceImplTest {
         assertNull(missing.getMetrics().getProfitLoss());
         assertEquals(new BigDecimal("20.0"), missing.getMetrics().getTodayProfitLoss());
         verify(marketDataApiClient).getQuotes(List.of("INFY", "TCS"));
+        if ("holdings".equals(route)) {
+            verify(portfolioService).findByPortfolioId(portfolioId);
+        } else {
+            org.mockito.Mockito.verifyNoInteractions(portfolioService);
+        }
         verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY", "TCS"), early);
         verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), later);
         verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), previous);

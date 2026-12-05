@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-04T12:36:39.648Z",
+  "generatedAt": "2026-12-04T14:15:08.656Z",
   "base": "https://am-dev.asrax.in/trade",
   "mode": "read",
   "scenario": "load",
@@ -8,490 +8,555 @@
   "totalRegistryEndpoints": 117,
   "endpoints": [
     {
-      "endpoint": "GET /v1/trades/filter",
+      "endpoint": "GET /v1/journal/adherence",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 2167.21625,
-      "p95Ms": 4437.728025,
-      "maxMs": 4984.711
+      "medMs": 514.0131,
+      "p95Ms": 6529.5779999999995,
+      "maxMs": 8444.1423
     },
     {
-      "endpoint": "GET /v1/trades/calendar/financial-year",
+      "endpoint": "GET /v1/portfolio-summary/compare",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 2459.52115,
-      "p95Ms": 3891.210325,
-      "maxMs": 4284.9652
-    },
-    {
-      "endpoint": "GET /v1/metrics/trends",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 2977.7202,
-      "p95Ms": 3744.16144,
-      "maxMs": 3813.86
-    },
-    {
-      "endpoint": "GET /v1/trades/calendar/month",
-      "count": 6,
-      "ok": 6,
-      "fail": 0,
-      "medMs": 2587.0175,
-      "p95Ms": 3729.404025,
-      "maxMs": 3975.0114
+      "medMs": 489.32795,
+      "p95Ms": 4486.19035,
+      "maxMs": 5795.6923
     },
     {
       "endpoint": "GET /v1/trades/calendar/custom",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 2076.35895,
-      "p95Ms": 3692.82915,
-      "maxMs": 4075.2254
-    },
-    {
-      "endpoint": "GET /v1/trades/details/portfolio/{portfolioId}",
-      "count": 7,
-      "ok": 7,
-      "fail": 0,
-      "medMs": 2262.7683,
-      "p95Ms": 3592.0731399999995,
-      "maxMs": 3819.037
-    },
-    {
-      "endpoint": "GET /v1/trades/calendar/quarter",
-      "count": 6,
-      "ok": 6,
-      "fail": 0,
-      "medMs": 2854.43305,
-      "p95Ms": 3372.3050249999997,
-      "maxMs": 3378.6409
-    },
-    {
-      "endpoint": "POST /v1/trades/details/filter",
-      "count": 6,
-      "ok": 6,
-      "fail": 0,
-      "medMs": 2305.1153999999997,
-      "p95Ms": 3188.0588,
-      "maxMs": 3451.051
+      "medMs": 2169.46255,
+      "p95Ms": 4140.20205,
+      "maxMs": 4510.3214
     },
     {
       "endpoint": "GET /v2/trades/details/portfolio/{portfolioId}",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 2299.4174000000003,
-      "p95Ms": 2748.0962,
-      "maxMs": 2749.046
+      "medMs": 2206.6447,
+      "p95Ms": 4092.733175,
+      "maxMs": 4382.8591
+    },
+    {
+      "endpoint": "GET /v1/trades/details/portfolio/{portfolioId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2529.03675,
+      "p95Ms": 3886.177,
+      "maxMs": 4006.6215
+    },
+    {
+      "endpoint": "GET /v1/trades/portfolio-details/{portfolioId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2100.4309000000003,
+      "p95Ms": 3541.231325,
+      "maxMs": 3668.1876
+    },
+    {
+      "endpoint": "GET /v1/heatmap/daily",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2354.62495,
+      "p95Ms": 2970.939025,
+      "maxMs": 3150.6948
+    },
+    {
+      "endpoint": "GET /v1/journal-templates",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 576.5723,
+      "p95Ms": 2911.9049,
+      "maxMs": 3380.036
+    },
+    {
+      "endpoint": "GET /v1/trades/calendar/month",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2270.5452999999998,
+      "p95Ms": 2906.213725,
+      "maxMs": 3021.9973
+    },
+    {
+      "endpoint": "GET /v1/heatmap/yearly",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 444.72429999999997,
+      "p95Ms": 2849.2602500000003,
+      "maxMs": 3647.8957
+    },
+    {
+      "endpoint": "GET /v1/trades/calendar/quarter",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2062.7201,
+      "p95Ms": 2680.458125,
+      "maxMs": 2818.6897
+    },
+    {
+      "endpoint": "POST /v1/trades/details/filter",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2045.7984999999999,
+      "p95Ms": 2635.2936,
+      "maxMs": 2700.6018
+    },
+    {
+      "endpoint": "GET /v1/trades/calendar/financial-year",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 2064.04,
+      "p95Ms": 2516.370875,
+      "maxMs": 2599.1367
     },
     {
       "endpoint": "GET /v1/trades/calendar/day",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 2067.7924000000003,
-      "p95Ms": 2738.957725,
-      "maxMs": 2819.1664
+      "medMs": 2026.7033999999999,
+      "p95Ms": 2484.107125,
+      "maxMs": 2591.4007
     },
     {
-      "endpoint": "GET /v1/trades/portfolio-details/{portfolioId}",
-      "count": 5,
-      "ok": 5,
+      "endpoint": "GET /v1/trades/filter",
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 2091.1549,
-      "p95Ms": 2656.35358,
-      "maxMs": 2783.761
-    },
-    {
-      "endpoint": "GET /v1/heatmap/daily",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 2538.865,
-      "p95Ms": 2563.52772,
-      "maxMs": 2569.3289
-    },
-    {
-      "endpoint": "GET /v1/heatmap/yearly",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 272.5753,
-      "p95Ms": 1964.7668599999997,
-      "maxMs": 2335.0934
-    },
-    {
-      "endpoint": "GET /v1/journal-templates/recommended",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 481.6018,
-      "p95Ms": 1963.2348399999996,
-      "maxMs": 2240.1753
-    },
-    {
-      "endpoint": "GET /v1/comparison/time-periods",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 469.0201,
-      "p95Ms": 1820.5536199999997,
-      "maxMs": 2133.5141
-    },
-    {
-      "endpoint": "GET /v1/journal/report-card",
-      "count": 4,
-      "ok": 4,
-      "fail": 0,
-      "medMs": 737.70775,
-      "p95Ms": 1772.7871099999995,
-      "maxMs": 1942.6415
-    },
-    {
-      "endpoint": "GET /v1/trade-summary/trades",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 802.6361,
-      "p95Ms": 1560.1267599999999,
-      "maxMs": 1670.8005
-    },
-    {
-      "endpoint": "GET /v1/heatmap/monthly",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 967.0693,
-      "p95Ms": 1396.93138,
-      "maxMs": 1479.4302
-    },
-    {
-      "endpoint": "GET /v1/analytics/trade-replays/date-range",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 296.466,
-      "p95Ms": 1308.4645199999998,
-      "maxMs": 1420.9088
-    },
-    {
-      "endpoint": "GET /v1/journal-templates",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 545.7096,
-      "p95Ms": 1169.7842,
-      "maxMs": 1255.082
+      "medMs": 2212.16335,
+      "p95Ms": 2376.3089,
+      "maxMs": 2386.2313
     },
     {
       "endpoint": "GET /v1/portfolio-summary/by-owner/{ownerId}",
-      "count": 7,
+      "count": 6,
       "ok": 6,
-      "fail": 1,
-      "medMs": 245.3822,
-      "p95Ms": 1150.1318899999992,
-      "maxMs": 1534.7045
+      "fail": 0,
+      "medMs": 441.32965,
+      "p95Ms": 2199.8408249999998,
+      "maxMs": 2776.9057
     },
     {
-      "endpoint": "GET /v1/comparison/portfolios",
-      "count": 5,
-      "ok": 5,
+      "endpoint": "GET /v1/trade-summary/trades",
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 410.5469,
-      "p95Ms": 957.8781199999999,
-      "maxMs": 1077.8138
+      "medMs": 1104.1779000000001,
+      "p95Ms": 2101.9548,
+      "maxMs": 2212.7814
+    },
+    {
+      "endpoint": "GET /v1/journal-templates/recommended",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 551.34365,
+      "p95Ms": 2080.8624999999997,
+      "maxMs": 2348.5896
+    },
+    {
+      "endpoint": "GET /v1/journal/date-range",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 488.50149999999996,
+      "p95Ms": 2035.2324250000001,
+      "maxMs": 2548.8227
+    },
+    {
+      "endpoint": "POST /v1/heatmap",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 692.553,
+      "p95Ms": 1650.9633250000002,
+      "maxMs": 1895.076
     },
     {
       "endpoint": "GET /v1/metrics/compare",
-      "count": 5,
-      "ok": 5,
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 626.8032,
-      "p95Ms": 920.4683399999999,
-      "maxMs": 939.0767
+      "medMs": 649.8914,
+      "p95Ms": 1459.44685,
+      "maxMs": 1693.2505
     },
     {
-      "endpoint": "POST /v1/comparison",
-      "count": 5,
-      "ok": 5,
+      "endpoint": "GET /v1/analytics/trade-replays/date-range",
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 448.052,
-      "p95Ms": 912.0340999999999,
-      "maxMs": 1021.7671
+      "medMs": 503.04589999999996,
+      "p95Ms": 1452.6390000000001,
+      "maxMs": 1749.2271
     },
     {
-      "endpoint": "GET /v1/trade-summary/basic/by-owner/{ownerId}",
-      "count": 5,
-      "ok": 5,
+      "endpoint": "GET /v1/heatmap/monthly",
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 378.5547,
-      "p95Ms": 880.9329399999999,
-      "maxMs": 985.6657
+      "medMs": 731.5881999999999,
+      "p95Ms": 1401.97995,
+      "maxMs": 1570.0509
+    },
+    {
+      "endpoint": "GET /v1/metrics/trends",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 747.85355,
+      "p95Ms": 1382.263375,
+      "maxMs": 1473.6523
+    },
+    {
+      "endpoint": "GET /v1/journal/report-card",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 635.37,
+      "p95Ms": 1328.6169249999998,
+      "maxMs": 1552.1851
+    },
+    {
+      "endpoint": "GET /v1/analytics/trade-replays/symbol/{symbol}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 502.34265,
+      "p95Ms": 1328.547325,
+      "maxMs": 1343.3332
+    },
+    {
+      "endpoint": "GET /v1/journal/user",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 638.89435,
+      "p95Ms": 1313.703225,
+      "maxMs": 1339.9609
     },
     {
       "endpoint": "POST /v1/trades/details/by-ids",
       "count": 6,
       "ok": 6,
       "fail": 0,
-      "medMs": 404.03105,
-      "p95Ms": 835.4693,
-      "maxMs": 904.0859
-    },
-    {
-      "endpoint": "GET /v1/portfolio-summary/by-owner",
-      "count": 7,
-      "ok": 5,
-      "fail": 2,
-      "medMs": 254.6649,
-      "p95Ms": 832.5550599999998,
-      "maxMs": 910.3501
-    },
-    {
-      "endpoint": "GET /v1/journal/adherence",
-      "count": 4,
-      "ok": 4,
-      "fail": 0,
-      "medMs": 329.9383,
-      "p95Ms": 816.1480849999998,
-      "maxMs": 900.5117
-    },
-    {
-      "endpoint": "GET /v1/portfolio-summary/{portfolioId}/asset-allocation",
-      "count": 7,
-      "ok": 7,
-      "fail": 0,
-      "medMs": 412.3088,
-      "p95Ms": 771.4072099999997,
-      "maxMs": 864.1388
-    },
-    {
-      "endpoint": "GET /v1/analytics/trade-replays/strategy/{strategyId}",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 323.9494,
-      "p95Ms": 769.9788699999999,
-      "maxMs": 819.5377
-    },
-    {
-      "endpoint": "GET /v1/analytics/trade-replays/portfolio/{portfolioId}",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 346.2441,
-      "p95Ms": 756.6010799999999,
-      "maxMs": 802.1963
-    },
-    {
-      "endpoint": "POST /v1/heatmap",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 519.7833,
-      "p95Ms": 710.76518,
-      "maxMs": 712.1386
-    },
-    {
-      "endpoint": "GET /v1/journal/date-range",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 444.7787,
-      "p95Ms": 678.2634599999999,
-      "maxMs": 699.026
-    },
-    {
-      "endpoint": "POST /v1/metrics",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 393.9799,
-      "p95Ms": 650.9150999999999,
-      "maxMs": 695.8063
-    },
-    {
-      "endpoint": "GET /v1/comparison/strategies",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 413.209,
-      "p95Ms": 646.61858,
-      "maxMs": 699.0072
-    },
-    {
-      "endpoint": "GET /v1/filters/default",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 372.7307,
-      "p95Ms": 646.55928,
-      "maxMs": 689.983
+      "medMs": 491.23235,
+      "p95Ms": 1289.97345,
+      "maxMs": 1540.2502
     },
     {
       "endpoint": "GET /v1/portfolio-summary/{portfolioId}",
-      "count": 7,
+      "count": 6,
       "ok": 6,
-      "fail": 1,
-      "medMs": 402.0106,
-      "p95Ms": 637.82483,
-      "maxMs": 653.0315
-    },
-    {
-      "endpoint": "GET /v1/analytics/trade-replays/trade/{tradeId}",
-      "count": 3,
-      "ok": 3,
       "fail": 0,
-      "medMs": 320.7876,
-      "p95Ms": 620.1912299999999,
-      "maxMs": 653.4583
+      "medMs": 482.92155,
+      "p95Ms": 1283.94935,
+      "maxMs": 1523.4582
     },
     {
       "endpoint": "GET /v1/journal-templates/my-templates",
-      "count": 5,
-      "ok": 5,
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 304.6934,
-      "p95Ms": 616.20398,
-      "maxMs": 630.7417
+      "medMs": 491.6289,
+      "p95Ms": 1280.0078250000001,
+      "maxMs": 1435.6455
+    },
+    {
+      "endpoint": "POST /v1/comparison",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 588.61735,
+      "p95Ms": 1277.002325,
+      "maxMs": 1415.1055
     },
     {
       "endpoint": "GET /v1/portfolio-summary/{portfolioId}/performance",
-      "count": 7,
-      "ok": 0,
-      "fail": 7,
-      "medMs": 429.6097,
-      "p95Ms": 599.54957,
-      "maxMs": 620.2154
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 532.4893,
+      "p95Ms": 1273.603425,
+      "maxMs": 1512.4743
     },
     {
-      "endpoint": "GET /v1/journal/lessons",
-      "count": 5,
-      "ok": 5,
+      "endpoint": "GET /v1/analytics/trade-replays/strategy/{strategyId}",
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 360.1325,
-      "p95Ms": 584.76316,
-      "maxMs": 611.4017
-    },
-    {
-      "endpoint": "GET /v1/preferences/dashboard",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 525.144,
-      "p95Ms": 534.74448,
-      "maxMs": 535.8112
-    },
-    {
-      "endpoint": "GET /v1/journal/mistakes/summary",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 325.8813,
-      "p95Ms": 532.03976,
-      "maxMs": 578.4654
-    },
-    {
-      "endpoint": "GET /v1/journal/export",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 461.2488,
-      "p95Ms": 529.62306,
-      "maxMs": 537.2202
-    },
-    {
-      "endpoint": "GET /v1/journal/user",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 330.0528,
-      "p95Ms": 519.98974,
-      "maxMs": 540.2829
-    },
-    {
-      "endpoint": "GET /v1/journal/summary",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 368.7403,
-      "p95Ms": 518.94822,
-      "maxMs": 531.6199
-    },
-    {
-      "endpoint": "GET /v1/journal-templates/favorites",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 333.0927,
-      "p95Ms": 514.33798,
-      "maxMs": 536.6426
-    },
-    {
-      "endpoint": "GET /v1/journal/trade/{tradeId}",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 278.3699,
-      "p95Ms": 501.0515899999999,
-      "maxMs": 525.794
-    },
-    {
-      "endpoint": "GET /v1/analytics/trade-replays/symbol/{symbol}",
-      "count": 3,
-      "ok": 3,
-      "fail": 0,
-      "medMs": 332.1432,
-      "p95Ms": 499.62339,
-      "maxMs": 518.2323
-    },
-    {
-      "endpoint": "GET /v1/filters",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 294.051,
-      "p95Ms": 486.0071999999999,
-      "maxMs": 533.1447
-    },
-    {
-      "endpoint": "GET /v1/notebook/tags",
-      "count": 5,
-      "ok": 5,
-      "fail": 0,
-      "medMs": 371.2195,
-      "p95Ms": 480.72272000000004,
-      "maxMs": 480.8219
-    },
-    {
-      "endpoint": "GET /v1/portfolio-summary/compare",
-      "count": 7,
-      "ok": 7,
-      "fail": 0,
-      "medMs": 302.6641,
-      "p95Ms": 458.8060299999999,
-      "maxMs": 500.9458
+      "medMs": 490.34270000000004,
+      "p95Ms": 1270.3467,
+      "maxMs": 1520.4745
     },
     {
       "endpoint": "GET /v1/notebook/items",
-      "count": 5,
-      "ok": 5,
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 361.5844,
-      "p95Ms": 434.30034,
-      "maxMs": 445.1889
+      "medMs": 477.796,
+      "p95Ms": 1234.63175,
+      "maxMs": 1483.1399
+    },
+    {
+      "endpoint": "GET /v1/journal/trade/{tradeId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 488.13075000000003,
+      "p95Ms": 1230.27865,
+      "maxMs": 1364.9773
+    },
+    {
+      "endpoint": "GET /v1/journal-templates/favorites",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 536.8991,
+      "p95Ms": 1176.609425,
+      "maxMs": 1283.832
+    },
+    {
+      "endpoint": "GET /v1/comparison/time-periods",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 583.1179999999999,
+      "p95Ms": 1157.1948499999999,
+      "maxMs": 1311.2727
+    },
+    {
+      "endpoint": "GET /v1/comparison/strategies",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 562.7616,
+      "p95Ms": 1146.776675,
+      "maxMs": 1332.4
+    },
+    {
+      "endpoint": "GET /v1/preferences/dashboard",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 498.4264,
+      "p95Ms": 1084.680575,
+      "maxMs": 1270.7408
+    },
+    {
+      "endpoint": "GET /v1/journal/export",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 488.49865,
+      "p95Ms": 1078.977125,
+      "maxMs": 1271.2112
     },
     {
       "endpoint": "GET /v1/metrics/types",
-      "count": 5,
-      "ok": 5,
+      "count": 6,
+      "ok": 6,
       "fail": 0,
-      "medMs": 236.3803,
-      "p95Ms": 415.79135999999994,
-      "maxMs": 457.4805
+      "medMs": 447.3523,
+      "p95Ms": 1055.5438,
+      "maxMs": 1256.4656
+    },
+    {
+      "endpoint": "GET /v1/portfolio-summary/by-owner",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 546.8414,
+      "p95Ms": 926.475575,
+      "maxMs": 966.1239
+    },
+    {
+      "endpoint": "POST /v1/metrics",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 587.3617999999999,
+      "p95Ms": 923.655675,
+      "maxMs": 1005.9316
+    },
+    {
+      "endpoint": "GET /v1/comparison/portfolios",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 560.61185,
+      "p95Ms": 843.96515,
+      "maxMs": 926.9701
+    },
+    {
+      "endpoint": "GET /v1/portfolio-summary/{portfolioId}/asset-allocation",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 478.0704,
+      "p95Ms": 793.88735,
+      "maxMs": 837.862
+    },
+    {
+      "endpoint": "GET /v1/trade-summary/basic/by-owner/{ownerId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 497.2599,
+      "p95Ms": 741.573925,
+      "maxMs": 819.5887
+    },
+    {
+      "endpoint": "GET /v1/analytics/trade-replays/trade/{tradeId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 484.25194999999997,
+      "p95Ms": 736.234275,
+      "maxMs": 816.0101
+    },
+    {
+      "endpoint": "GET /v1/journal/lessons",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 496.08715,
+      "p95Ms": 728.941775,
+      "maxMs": 794.0798
+    },
+    {
+      "endpoint": "GET /v1/analytics/trade-replays/portfolio/{portfolioId}",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 489.32705,
+      "p95Ms": 720.86725,
+      "maxMs": 788.7064
+    },
+    {
+      "endpoint": "GET /v1/notebook/tags",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 479.53549999999996,
+      "p95Ms": 535.9231749999999,
+      "maxMs": 552.5292
+    },
+    {
+      "endpoint": "GET /v1/filters",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 486.5488,
+      "p95Ms": 534.666325,
+      "maxMs": 546.5818
+    },
+    {
+      "endpoint": "GET /v1/journal/mistakes/summary",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 484.66049999999996,
+      "p95Ms": 510.89869999999996,
+      "maxMs": 517.7451
+    },
+    {
+      "endpoint": "GET /v1/journal/summary",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 483.89665,
+      "p95Ms": 509.06269999999995,
+      "maxMs": 516.1496
+    },
+    {
+      "endpoint": "GET /v1/filters/default",
+      "count": 6,
+      "ok": 6,
+      "fail": 0,
+      "medMs": 475.76135,
+      "p95Ms": 499.56354999999996,
+      "maxMs": 503.1844
     }
+  ],
+  "untestedEndpoints": [
+    "POST /v1/portfolio-summary/{portfolioId}/recalculate",
+    "POST /v1/trades/details",
+    "PUT /v1/trades/details/{tradeId}",
+    "POST /v1/trades/details/batch",
+    "DELETE /v1/trades/details/{tradeId}",
+    "POST /v1/portfolios",
+    "PUT /v1/portfolios/{portfolioId}",
+    "DELETE /v1/portfolios/{portfolioId}",
+    "POST /v1/trade-summary",
+    "GET /v1/trade-summary/basic/{id}",
+    "GET /v1/trade-summary/detailed/by-basic/{basicId}",
+    "GET /v1/trade-summary/detailed/{id}",
+    "GET /v1/trade-summary/composite/{id}",
+    "DELETE /v1/trade-summary/{id}",
+    "POST /v1/filters",
+    "GET /v1/filters/{filterId}",
+    "PUT /v1/filters/{filterId}",
+    "GET /v1/filters/apply/{filterId}",
+    "PUT /v1/filters/{filterId}/default",
+    "POST /v1/filters/save-current",
+    "DELETE /v1/filters/{filterId}",
+    "DELETE /v1/filters/bulk",
+    "POST /v1/journal-templates",
+    "GET /v1/journal-templates/{templateId}",
+    "PUT /v1/journal-templates/{templateId}",
+    "POST /v1/journal-templates/{templateId}/favorite",
+    "POST /v1/journal-templates/{templateId}/use",
+    "DELETE /v1/journal-templates/{templateId}",
+    "POST /v1/notebook/tags",
+    "PUT /v1/notebook/tags/{tagId}",
+    "POST /v1/notebook/items",
+    "GET /v1/notebook/items/{itemId}",
+    "PUT /v1/notebook/items/{itemId}",
+    "DELETE /v1/notebook/items/{itemId}",
+    "DELETE /v1/notebook/tags/{tagId}",
+    "POST /v1/journal/seed-demo",
+    "POST /v1/journal",
+    "GET /v1/journal/{entryId}",
+    "PUT /v1/journal/{entryId}",
+    "PUT /v1/journal/{entryId}/pre-plan",
+    "PUT /v1/journal/{entryId}/execution",
+    "PUT /v1/journal/{entryId}/post-review",
+    "POST /v1/journal/{entryId}/link-trade",
+    "POST /v1/journal/{entryId}/attachments",
+    "GET /v1/journal/{entryId}/attachments",
+    "DELETE /v1/journal/{entryId}/attachments",
+    "POST /v1/journal/bulk/tags",
+    "POST /v1/journal/bulk/archive",
+    "POST /v1/journal/bulk/delete",
+    "POST /v1/journal/from-trades",
+    "POST /v1/journal/import [json]",
+    "POST /v1/journal/import [multipart]",
+    "DELETE /v1/journal/{entryId}",
+    "POST /v1/analytics/trade-replays",
+    "GET /v1/analytics/trade-replays/{replayId}",
+    "DELETE /v1/analytics/trade-replays/{replayId}",
+    "POST /v1/preferences/dashboard",
+    "POST /v1/preferences/dashboard/reset",
+    "GET /actuator/health",
+    "GET /actuator/info",
+    "GET /actuator/metrics",
+    "GET /actuator/prometheus",
+    "GET /api-docs"
   ]
 }

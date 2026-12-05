@@ -2,6 +2,8 @@ package am.trade.api.client;
 
 import am.trade.api.config.MarketDataApiConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.web.client.MockServerRestTemplateCustomizer;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpMethod;
@@ -11,9 +13,14 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
@@ -21,6 +28,59 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 class MarketDataApiClientHistoricalTests {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharesConcurrentLookupsAndFetchesAgainAfterCompletion(boolean historical) throws Exception {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "");
+        var server = customizer.getServer();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var path = historical ? "/v1/market-data/historical-data" : "/v1/market-data/ohlc";
+        var body = historical
+                ? "{\"data\":{\"TCS\":{\"candles\":[[\"2026-04-13\",1,1,1,12]]}}}"
+                : "{\"data\":{\"TCS\":{\"lastPrice\":110,\"previousClose\":100}}}";
+        var response = withSuccess(body, MediaType.APPLICATION_JSON);
+        server.expect(requestTo(path)).andRespond(request -> {
+            entered.countDown();
+            try {
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException(e);
+            }
+            return response.createResponse(request);
+        });
+        server.expect(requestTo(path)).andRespond(response);
+
+        Supplier<Map<String, ?>> lookup = historical
+                ? () -> client.getClosesOnOrBefore(List.of("TCS"), LocalDate.of(2026, 4, 13))
+                : () -> client.getQuotes(List.of("TCS"));
+        var first = new FutureTask<>(lookup::get);
+        var second = new FutureTask<>(lookup::get);
+        new Thread(first).start();
+        var follower = new Thread(second);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            follower.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (follower.getState() != Thread.State.WAITING && !second.isDone() && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertEquals(Thread.State.WAITING, follower.getState());
+        } finally {
+            release.countDown();
+        }
+        var result = first.get(5, TimeUnit.SECONDS);
+        assertTrue(result.containsKey("TCS"));
+        assertEquals(result, second.get(5, TimeUnit.SECONDS));
+        assertEquals(result, lookup.get());
+        server.verify();
+    }
+
     @Test
     void usesMarketDataCacheByDefaultAndKeepsTheProviderRefreshOverride() {
         var config = new MarketDataApiConfig();

@@ -205,7 +205,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             healOrphanedImportedTrades(portfolioId, userId);
             trades = tradeDetailsService.findModelsByUserIdAndPortfolioId(userId, portfolioId);
         }
-        enrichWithLivePrices(trades);
+        enrichWithLivePrices(trades, true);
         return trades;
     }
 
@@ -343,6 +343,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
     
     private void enrichWithLivePrices(List<TradeDetails> trades) {
+        enrichWithLivePrices(trades, false);
+    }
+
+    private void enrichWithLivePrices(List<TradeDetails> trades, boolean completePortfolio) {
         if (trades == null || trades.isEmpty()) {
             return;
         }
@@ -401,7 +405,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 .collect(Collectors.toList());
 
         if (symbols.isEmpty()) {
-            if (!mfEnriched.isEmpty()) {
+            if (completePortfolio && !mfEnriched.isEmpty()) {
                 refreshPortfolioTotalValues(openTrades);
             }
             return;
@@ -413,7 +417,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     quotes != null ? quotes.size() : 0);
 
             if (quotes == null || quotes.isEmpty()) {
-                if (!mfEnriched.isEmpty()) {
+                if (completePortfolio && !mfEnriched.isEmpty()) {
                     refreshPortfolioTotalValues(openTrades);
                 }
                 return;
@@ -555,7 +559,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             // Persist portfolio card totalValue from live/import marks (LTP itself stays in-memory).
-            refreshPortfolioTotalValues(openTrades);
+            if (completePortfolio) {
+                refreshPortfolioTotalValues(openTrades);
+            }
         } catch (Exception e) {
             log.error("Error enriching trades with live prices", e);
         }

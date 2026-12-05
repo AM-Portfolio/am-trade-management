@@ -22,6 +22,8 @@ public interface TradeDetailsService {
     Optional<TradeDetails> findModelByTradeId(String tradeId);
     
     void deleteByTradeId(String tradeId);
+
+    void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds);
     
     void deleteByPortfolioId(String portfolioId);
     

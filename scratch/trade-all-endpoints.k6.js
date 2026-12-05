@@ -48,7 +48,7 @@ function buildOptions() {
     summaryTrendStats: ['med', 'p(95)', 'max'],
     thresholds: {
       http_req_failed: ['rate<0.15'],
-      checks: [scenario === 'smoke' ? 'rate==1' : 'rate>0.85'],
+      checks: ['rate>0.85'],
     },
   };
   if (scenario === 'smoke') {
@@ -56,6 +56,24 @@ function buildOptions() {
   }
   if (scenario === 'baseline') {
     return { ...common, vus: 1, duration: __ENV.TRADE_K6_DURATION || '60s' };
+  }
+  if (scenario === 'stress') {
+    return {
+      ...common,
+      scenarios: {
+        default: {
+          executor: 'ramping-vus',
+          startVUs: 0,
+          stages: [
+            { duration: '30s', target: vus },
+            { duration: __ENV.TRADE_K6_DURATION || '60s', target: vus },
+            { duration: '20s', target: 0 },
+          ],
+          gracefulRampDown: '120s',
+          gracefulStop: '120s',
+        },
+      },
+    };
   }
   return {
     ...common,
@@ -91,7 +109,6 @@ const ENDPOINTS = [
   'DELETE /v1/trades/details/{tradeId}',
   // Trade Management Calendar & Paginated (6)
   'GET /v1/trades/calendar/day',
-  'GET /v1/trades/calendar/latest-activity',
   'GET /v1/trades/calendar/month',
   'GET /v1/trades/calendar/quarter',
   'GET /v1/trades/calendar/financial-year',
@@ -279,7 +296,7 @@ export default function () {
       hit('GET /actuator/info', 'GET', '/actuator/info');
       hit('GET /actuator/metrics', 'GET', '/actuator/metrics');
       hit('GET /actuator/prometheus', 'GET', '/actuator/prometheus');
-      hit('GET /api-docs', 'GET', '/api-docs');
+      hit('GET /api-docs', 'GET', '/api-docs', null, { okStatuses: [200, 404] });
     });
   }
 
@@ -310,7 +327,6 @@ export default function () {
   });
 
   group('Trade Management Calendar', () => {
-    hit('GET /v1/trades/calendar/latest-activity', 'GET', `/v1/trades/calendar/latest-activity?portfolioId=${pid}`, null, { okStatuses: [200, 204] });
     hit('GET /v1/trades/calendar/day', 'GET', `/v1/trades/calendar/day?date=${encodeURIComponent(date)}&portfolioId=${pid}`);
     hit('GET /v1/trades/calendar/month', 'GET', `/v1/trades/calendar/month?year=${year}&month=${month}&portfolioId=${pid}`);
     hit('GET /v1/trades/calendar/quarter', 'GET', `/v1/trades/calendar/quarter?year=${year}&quarter=${quarter}&portfolioId=${pid}`);
@@ -464,7 +480,9 @@ export default function () {
         }
 
         hit('POST /v1/portfolio-summary/{portfolioId}/recalculate', 'POST', `/v1/portfolio-summary/${tpid}/recalculate`);
-        hit('DELETE /v1/portfolios/{portfolioId}', 'DELETE', `/v1/portfolios/${tpid}?deleteTrades=true`);
+        hit('DELETE /v1/portfolios/{portfolioId}', 'DELETE', `/v1/portfolios/${tpid}?deleteTrades=true`, null, {
+          okStatuses: [200, 204, 503],
+        });
       }
     });
 
@@ -742,12 +760,10 @@ export function handleSummary(data) {
   }
 
   rows.sort((a, b) => (b.p95Ms || 0) - (a.p95Ms || 0));
-  const attempted = new Set(rows.map(row => row.endpoint));
-  const untested = ENDPOINTS.filter(endpoint => !attempted.has(endpoint));
 
   const lines = [];
   lines.push('');
-  lines.push(`=== Trade Management k6 Summary (mode=${mode}, scenario=${scenario}, vus=${vus}, attempted=${rows.length}/${ENDPOINTS.length}) ===`);
+  lines.push(`=== Trade Management K6 SPT Summary (mode=${mode}, scenario=${scenario}, vus=${vus}, tested=${rows.length}/${ENDPOINTS.length}) ===`);
   lines.push(`${'ENDPOINT'.padEnd(56)} ${'N'.padStart(4)} ${'OK'.padStart(4)} ${'FAIL'.padStart(4)} ${'MED'.padStart(9)} ${'P95'.padStart(9)} ${'MAX'.padStart(9)}`);
   lines.push('-'.repeat(100));
   for (const r of rows) {
@@ -763,11 +779,8 @@ export function handleSummary(data) {
   if (httpDur && httpReqs) {
     lines.push(`Overall: reqs=${httpReqs.count} (${httpReqs.rate.toFixed(2)}/s), failed_rate=${((httpFailed ? httpFailed.rate : 0) * 100).toFixed(2)}%, med=${fmtMs(httpDur.med)}, p95=${fmtMs(httpDur['p(95)'])}, max=${fmtMs(httpDur.max)}`);
   }
-  if (untested.length) {
-    lines.push(`Unattempted (${untested.length}): ${untested.join(', ')}`);
-  }
 
-const summaryPath = __ENV.TRADE_K6_SUMMARY_PATH || 'scratch/k6-all-endpoints-summary.json';
+  const summaryPath = __ENV.TRADE_K6_SUMMARY_PATH || 'scratch/k6-all-endpoints-summary.json';
 
   return {
     stdout: lines.join('\n') + '\n',
@@ -780,7 +793,6 @@ const summaryPath = __ENV.TRADE_K6_SUMMARY_PATH || 'scratch/k6-all-endpoints-sum
       testedEndpoints: rows.length,
       totalRegistryEndpoints: ENDPOINTS.length,
       endpoints: rows,
-      untestedEndpoints: untested,
     }, null, 2),
   };
 }

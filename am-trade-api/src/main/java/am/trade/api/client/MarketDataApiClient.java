@@ -29,7 +29,11 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 @Slf4j
 @Component
@@ -46,6 +50,14 @@ public class MarketDataApiClient {
     private final MarketDataApiConfig config;
     private final RestTemplate restTemplate;
     private final String jwtSecret;
+    private final ConcurrentHashMap<QuoteRequest, CompletableFuture<Map<String, MarketDataResponse>>> quoteRequests =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<HistoricalRequest, CompletableFuture<Map<String, Double>>> historicalRequests =
+            new ConcurrentHashMap<>();
+
+    // The forwarded authorization can affect the downstream result.
+    private record QuoteRequest(String authorization, List<String> symbols, boolean refresh) {}
+    private record HistoricalRequest(String authorization, List<String> symbols, LocalDate asOf) {}
 
     @Value("${am.trade.market-data.l1-cache.enabled:true}")
     private boolean isL1CacheEnabled;
@@ -180,12 +192,21 @@ public class MarketDataApiClient {
         if (cleanSymbols.isEmpty()) {
             return new HashMap<>();
         }
-        return fetchQuotesFromApi(cleanSymbols);
+        var request = new QuoteRequest(resolveAuthToken(), List.copyOf(cleanSymbols), forceQuoteRefresh);
+        var shared = shareInFlight(quoteRequests, request, () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
+        Map<String, MarketDataResponse> result = new HashMap<>();
+        shared.forEach((symbol, quote) -> {
+            var ohlc = quote.getOhlc();
+            result.put(symbol, new MarketDataResponse(quote.getLastPrice(), quote.getPreviousClose(), quote.getChange(),
+                    ohlc == null ? null : new MarketDataResponse.Ohlc(
+                            ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose())));
+        });
+        return result;
     }
 
     private Map<String, Double> fetchFromApi(Iterable<? extends String> missingSymbols) {
         Map<String, Double> currentPrices = new HashMap<>();
-        fetchQuotesFromApi(missingSymbols).forEach((symbol, quote) -> {
+        fetchQuotesFromApi(missingSymbols, forceQuoteRefresh).forEach((symbol, quote) -> {
             if (quote != null && quote.getLastPrice() != null) {
                 currentPrices.put(symbol, quote.getLastPrice());
             }
@@ -193,7 +214,8 @@ public class MarketDataApiClient {
         return currentPrices;
     }
 
-    private Map<String, MarketDataResponse> fetchQuotesFromApi(Iterable<? extends String> missingSymbols) {
+    private Map<String, MarketDataResponse> fetchQuotesFromApi(
+            Iterable<? extends String> missingSymbols, boolean refresh) {
         Map<String, MarketDataResponse> quotes = new HashMap<>();
         String symbolsParam = String.join(",", missingSymbols);
         
@@ -204,7 +226,7 @@ public class MarketDataApiClient {
         OhlcDataRequest request = OhlcDataRequest.builder()
                 .symbols(symbolsParam)
                 .timeFrame("1D")
-                .refresh(forceQuoteRefresh)
+                .refresh(refresh)
                 .indexSymbol(false)
                 .build();
 
@@ -272,11 +294,42 @@ public class MarketDataApiClient {
         if (asOf == null || symbols.isEmpty()) {
             return closes;
         }
+        // Keep existing chunk boundaries and allow each caller to mutate its result.
         for (int start = 0; start < symbols.size(); start += HISTORICAL_SYMBOL_BATCH_SIZE) {
-            List<String> batch = symbols.subList(start, Math.min(start + HISTORICAL_SYMBOL_BATCH_SIZE, symbols.size()));
-            fetchHistoricalCloses(batch, asOf, closes);
+            List<String> batch = List.copyOf(symbols.subList(start, Math.min(start + HISTORICAL_SYMBOL_BATCH_SIZE, symbols.size())));
+            var request = new HistoricalRequest(resolveAuthToken(), batch, asOf);
+            closes.putAll(shareInFlight(historicalRequests, request, () -> {
+                Map<String, Double> batchCloses = new HashMap<>();
+                fetchHistoricalCloses(batch, asOf, batchCloses);
+                return batchCloses;
+            }));
         }
         return closes;
+    }
+
+    private static <K, V> V shareInFlight(
+            ConcurrentHashMap<K, CompletableFuture<V>> requests, K key, Supplier<V> lookup) {
+        var pending = new CompletableFuture<V>();
+        var existing = requests.putIfAbsent(key, pending);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error cause) throw cause;
+                throw failure;
+            }
+        }
+        try {
+            V result = lookup.get();
+            requests.remove(key, pending);
+            pending.complete(result);
+            return result;
+        } catch (RuntimeException | Error failure) {
+            requests.remove(key, pending);
+            pending.completeExceptionally(failure);
+            throw failure;
+        }
     }
 
     private void fetchHistoricalCloses(List<String> symbols, LocalDate asOf, Map<String, Double> closes) {
