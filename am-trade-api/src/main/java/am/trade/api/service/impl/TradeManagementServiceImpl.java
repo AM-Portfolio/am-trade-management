@@ -854,6 +854,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         String symbol = rawSymbol.substring(rawSymbol.lastIndexOf(':') + 1);
         MarketDataResponse quote = quotes.get(symbol);
         if (quote == null) {
+            quote = quotes.get(symbol.toUpperCase(java.util.Locale.ROOT));
+        }
+        if (quote == null) {
             quote = quotes.get(rawSymbol);
         }
         Double price = quote == null ? null : quote.getLastPrice();

@@ -403,8 +403,7 @@ class MarketDataApiClientHistoricalTests {
                         MediaType.APPLICATION_JSON));
         assertEquals(Map.of("RELIANCE", 2800.0),
                 client.getClosesOnOrBefore(new ArrayList<>(List.of(" nse:reliance ", "RELIANCE")), past));
-        assertEquals(Map.of("RELIANCE", 2800.0),
-                client.getClosesOnOrBefore(List.of("RELIANCE"), past));
+        assertEquals(2800.0, client.getCloseOnOrBefore("reliance", past));
         server.verify();
     }
 }

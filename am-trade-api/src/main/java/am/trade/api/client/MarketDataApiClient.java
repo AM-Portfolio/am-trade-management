@@ -98,7 +98,7 @@ public class MarketDataApiClient {
     private final long quoteTtlSeconds;
     private final com.github.benmanes.caffeine.cache.LoadingCache<String, Double> localCache;
     private final com.github.benmanes.caffeine.cache.Cache<String, CachedQuote> quoteCache;
-    private final com.github.benmanes.caffeine.cache.Cache<String, Boolean> missedQuoteCache;
+    private final com.github.benmanes.caffeine.cache.Cache<String, Instant> missedQuoteCache;
     private final com.github.benmanes.caffeine.cache.Cache<HistoricalCloseKey, Double> historicalCloseCache =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
                     .expireAfterWrite(30, TimeUnit.MINUTES)
@@ -270,7 +270,7 @@ public class MarketDataApiClient {
             CachedQuote cached = useQuoteCache ? quoteCache.getIfPresent(symbol) : null;
             if (cached != null && isCacheEntryValid(cached, nowIst, holidays)) {
                 result.put(symbol, copyQuote(cached.response()));
-            } else if (!useQuoteCache || missedQuoteCache.getIfPresent(symbol) == null) {
+            } else if (!useQuoteCache || !isMissedEntryValid(missedQuoteCache.getIfPresent(symbol), nowIst, holidays)) {
                 missing.add(symbol);
             }
         }
@@ -294,7 +294,7 @@ public class MarketDataApiClient {
                 for (String symbol : stableSymbols) {
                     MarketDataResponse quote = shared.get(symbol);
                     if (quote == null || quote.getLastPrice() == null) {
-                        missedQuoteCache.put(symbol, Boolean.TRUE);
+                        missedQuoteCache.put(symbol, nowInstant);
                     }
                 }
             }
@@ -314,18 +314,24 @@ public class MarketDataApiClient {
     }
 
     private boolean isCacheEntryValid(CachedQuote entry, ZonedDateTime nowIst, Set<LocalDate> holidays) {
-        if (entry == null || entry.response() == null) {
+        if (entry == null || entry.response() == null || crossedMarketOpen(entry.cachedAt(), nowIst, holidays)) {
             return false;
         }
-        ZonedDateTime cachedIst = entry.cachedAt().atZone(MARKET_ZONE);
-        LocalDate today = nowIst.toLocalDate();
-        if (NseMarketCalendar.isTradingDay(today, holidays)) {
-            ZonedDateTime todayOpen = NseMarketCalendar.sessionOpenIst(today);
-            if (!nowIst.isBefore(todayOpen) && cachedIst.isBefore(todayOpen)) {
-                return false;
-            }
-        }
         return isQuoteFresh(entry.response(), nowIst, holidays);
+    }
+
+    private boolean isMissedEntryValid(Instant missedAt, ZonedDateTime nowIst, Set<LocalDate> holidays) {
+        return missedAt != null && !crossedMarketOpen(missedAt, nowIst, holidays);
+    }
+
+    private static boolean crossedMarketOpen(Instant cachedAt, ZonedDateTime nowIst, Set<LocalDate> holidays) {
+        ZonedDateTime cachedIst = cachedAt.atZone(MARKET_ZONE);
+        LocalDate today = nowIst.toLocalDate();
+        if (!NseMarketCalendar.isTradingDay(today, holidays)) {
+            return false;
+        }
+        ZonedDateTime todayOpen = NseMarketCalendar.sessionOpenIst(today);
+        return !nowIst.isBefore(todayOpen) && cachedIst.isBefore(todayOpen);
     }
 
     private boolean isQuoteFresh(MarketDataResponse quote, ZonedDateTime nowIst, Set<LocalDate> holidays) {
@@ -447,7 +453,10 @@ public class MarketDataApiClient {
         if (symbol == null || symbol.isBlank() || asOf == null) {
             return null;
         }
-        String clean = symbol.contains(":") ? symbol.substring(symbol.lastIndexOf(':') + 1) : symbol.trim();
+        String clean = normalizeSymbol(symbol);
+        if (clean == null) {
+            return null;
+        }
         return getClosesOnOrBefore(List.of(clean), asOf).get(clean);
     }
 
