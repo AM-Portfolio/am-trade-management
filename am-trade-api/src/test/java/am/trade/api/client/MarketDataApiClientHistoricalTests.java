@@ -1,6 +1,7 @@
 package am.trade.api.client;
 
 import am.trade.api.config.MarketDataApiConfig;
+import am.trade.exceptions.MarketDataUnavailableException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -20,6 +21,7 @@ import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
@@ -111,6 +113,7 @@ class MarketDataApiClientHistoricalTests {
     void limitsBatchSizeAndKeepsSuccessfulSymbolsWhenAnotherChunkFails() {
         var config = new MarketDataApiConfig();
         config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
         var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
         var server = customizer.getServer();
@@ -142,6 +145,7 @@ class MarketDataApiClientHistoricalTests {
     void cachesIsinQueryAndPastHistoricalLookupsWhenL1CacheEnabled() {
         var config = new MarketDataApiConfig();
         config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
         var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
         ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
@@ -178,6 +182,79 @@ class MarketDataApiClientHistoricalTests {
         LocalDate past = LocalDate.of(2026, 4, 13);
         assertEquals(Map.of("RELIANCE", 2800.0), client.getClosesOnOrBefore(List.of("RELIANCE"), past));
         assertEquals(Map.of("RELIANCE", 2800.0), client.getClosesOnOrBefore(List.of("RELIANCE"), past));
+        server.verify();
+    }
+
+    @Test
+    void negativeCachesEmptyResponsesWithoutMaskingServerErrors() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
+        var server = customizer.getServer();
+
+        server.expect(requestTo("/v1/securities/batch-search"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.searchFields[0]").value("ISIN"))
+                .andRespond(withSuccess("""
+                        {"data":{"results":[{"query":"INE999999999","matches":[]}]}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/securities/batch-search"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.searchFields[0]").value("SYMBOL"))
+                .andRespond(withSuccess("""
+                        {"data":{"results":[{"query":"UNKNOWN_TICKER","matches":[]}]}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/historical-data"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"UNKNOWN_TICKER":{"candles":[]}}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/historical-data"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withServerError());
+        server.expect(requestTo("/v1/market-data/historical-data"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"RECOVERED":{"candles":[["2026-04-13",1,1,1,500]]}}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"MISSING_QUOTE":{"lastPrice":null}}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withServerError());
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"RECOVERED_QUOTE":{"lastPrice":250.0,"previousClose":245.0}}}
+                        """, MediaType.APPLICATION_JSON));
+
+        assertTrue(client.resolveTickersByIsins(List.of("INE999999999")).isEmpty());
+        assertTrue(client.resolveTickersByIsins(List.of("INE999999999")).isEmpty());
+
+        assertTrue(client.resolveTickersByQueries(List.of("UNKNOWN_TICKER"), List.of("SYMBOL", "COMPANY_NAME")).isEmpty());
+        assertTrue(client.resolveTickersByQueries(List.of("UNKNOWN_TICKER"), List.of("SYMBOL", "COMPANY_NAME")).isEmpty());
+
+        LocalDate past = LocalDate.of(2026, 4, 13);
+        assertTrue(client.getClosesOnOrBefore(List.of("UNKNOWN_TICKER"), past).isEmpty());
+        assertTrue(client.getClosesOnOrBefore(List.of("UNKNOWN_TICKER"), past).isEmpty());
+
+        // Server error must not be negative-cached so the next lookup retries cleanly.
+        assertTrue(client.getClosesOnOrBefore(List.of("RECOVERED"), past).isEmpty());
+        assertEquals(Map.of("RECOVERED", 500.0), client.getClosesOnOrBefore(List.of("RECOVERED"), past));
+
+        assertTrue(client.getQuotes(List.of("MISSING_QUOTE")).get("MISSING_QUOTE").getLastPrice() == null);
+        // Second call within TTL hits missedQuoteCache without hitting /ohlc again.
+        assertTrue(client.getQuotes(List.of("MISSING_QUOTE")).isEmpty());
+
+        assertThrows(MarketDataUnavailableException.class,
+                () -> client.getQuotes(List.of("RECOVERED_QUOTE")));
+        assertEquals(250.0, client.getQuotes(List.of("RECOVERED_QUOTE")).get("RECOVERED_QUOTE").getLastPrice());
         server.verify();
     }
 }

@@ -53,6 +53,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -369,6 +370,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         if (trades == null || trades.isEmpty()) {
             return;
         }
+        long startNs = System.nanoTime();
+        long resolveMs = 0;
+        long mfMs = 0;
+        long quotesMs = 0;
+        long histMs = 0;
 
         Map<String, String> symbolBefore = new java.util.HashMap<>();
         for (TradeDetails trade : trades) {
@@ -378,6 +384,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
 
         // ISIN + SYMBOL/NAME canonicalize for every open/closed trade on the read path.
+        long resolveStartNs = System.nanoTime();
         try {
             if (portfolioSyncInstrumentResolver != null) {
                 portfolioSyncInstrumentResolver.resolveForSync(trades);
@@ -385,6 +392,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         } catch (Exception e) {
             log.warn("Symbol resolve during enrich failed: {}", e.getMessage());
         }
+        resolveMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - resolveStartNs);
 
         List<TradeDetails> toPersist = trades.stream()
                 .filter(t -> t != null && t.getTradeId() != null)
@@ -412,7 +420,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
 
         // Scheme MF: EOD NAV + schemeName from am-parser (not equity LTP).
+        long mfStartNs = System.nanoTime();
         List<TradeDetails> mfEnriched = enrichSchemeMfFromCatalog(openTrades);
+        mfMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs);
 
         List<String> symbols = openTrades.stream()
                 .filter(t -> !mfEnriched.contains(t))
@@ -427,11 +437,16 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             if (completePortfolio && !mfEnriched.isEmpty()) {
                 refreshPortfolioTotalValues(openTrades);
             }
+            log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols=0 resolveMs={} mfMs={} quotesMs=0 histMs=0 totalMs={}",
+                    trades.size(), openTrades.size(), mfEnriched.size(), resolveMs, mfMs,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
             return;
         }
 
         try {
+            long quotesStartNs = System.nanoTime();
             Map<String, MarketDataResponse> quotes = marketDataApiClient.getQuotes(symbols);
+            quotesMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - quotesStartNs);
             log.info("[enrichWithLivePrices] Live quotes received from API for {} symbols",
                     quotes != null ? quotes.size() : 0);
 
@@ -439,6 +454,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 if (completePortfolio && !mfEnriched.isEmpty()) {
                     refreshPortfolioTotalValues(openTrades);
                 }
+                log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs=0 totalMs={}",
+                        trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
                 return;
             }
 
@@ -449,7 +467,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     .map(trade -> resolveEquityPrice(trade, quotes))
                     .filter(java.util.Objects::nonNull)
                     .toList();
+            long histStartNs = System.nanoTime();
             Map<LocalDate, Map<String, Double>> historicalCloses = fetchHistoricalCloses(equityPrices, previousDate);
+            histMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - histStartNs);
             equityPrices.forEach(pricing -> {
                 TradeDetails trade = pricing.trade();
                 String cleanSymbol = pricing.symbol();
@@ -581,6 +601,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             if (completePortfolio) {
                 refreshPortfolioTotalValues(openTrades);
             }
+            log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs={} totalMs={}",
+                    trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs, histMs,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
         } catch (Exception e) {
             log.error("Error enriching trades with live prices", e);
         }
