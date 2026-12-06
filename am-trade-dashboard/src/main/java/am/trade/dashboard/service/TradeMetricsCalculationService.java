@@ -105,12 +105,16 @@ public class TradeMetricsCalculationService {
                 .filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         
-        long winCount = trades.stream()
-                .filter(t -> t.getMetrics() != null && t.getMetrics().getProfitLoss() != null && t.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO) > 0)
+        long eligibleCount = trades.stream()
+                .filter(t -> t.getMetrics() != null && t.getMetrics().getProfitLoss() != null)
                 .count();
-        
-        BigDecimal winRate = trades.isEmpty() ? BigDecimal.ZERO : 
-                BigDecimal.valueOf(winCount * 100.0 / trades.size()).setScale(2, ROUNDING_MODE);
+        long winCount = trades.stream()
+                .filter(t -> t.getMetrics() != null && t.getMetrics().getProfitLoss() != null
+                        && t.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO) > 0)
+                .count();
+
+        BigDecimal winRate = eligibleCount == 0 ? BigDecimal.ZERO :
+                BigDecimal.valueOf(winCount * 100.0 / eligibleCount).setScale(2, ROUNDING_MODE);
         
         // Set legacy metrics
         summary.setTotalProfitLoss(totalProfitLoss);

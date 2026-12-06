@@ -15,6 +15,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.cache.CacheManager;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +42,8 @@ class PortfolioApiServiceImplDeleteTest {
     private TradeDetailsService tradeDetailsService;
     @Mock
     private AmPortfolioDeleteClient amPortfolioDeleteClient;
+    @Mock
+    private CacheManager cacheManager;
 
     private PortfolioApiServiceImpl service;
 
@@ -51,7 +54,8 @@ class PortfolioApiServiceImplDeleteTest {
                 portfolioPersistenceService,
                 tradeApiService,
                 tradeDetailsService,
-                amPortfolioDeleteClient);
+                amPortfolioDeleteClient,
+                cacheManager);
     }
 
     @AfterEach
