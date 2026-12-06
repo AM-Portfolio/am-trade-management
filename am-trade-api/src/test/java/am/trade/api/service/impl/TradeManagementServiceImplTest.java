@@ -68,7 +68,8 @@ class TradeManagementServiceImplTest {
         tradeManagementService = new TradeManagementServiceImpl(tradeDetailsService, portfolioRepository,
                 portfolioService, tradeDetailsMapper, appLogger, marketDataApiClient,
                 new am.trade.common.util.ValidationUtils(), portfolioSyncInstrumentResolver,
-                mutualFundNavClient, cacheManager);
+                mutualFundNavClient, cacheManager,
+                new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules());
     }
 
     @org.junit.jupiter.api.AfterEach
