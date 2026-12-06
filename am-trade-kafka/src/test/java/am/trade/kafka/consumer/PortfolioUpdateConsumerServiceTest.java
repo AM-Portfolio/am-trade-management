@@ -16,6 +16,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.CacheManager;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -45,6 +46,7 @@ class PortfolioUpdateConsumerServiceTest {
     @Mock private TradeProcessingService tradeProcessingService;
     @Mock private TradeSummaryService tradeSummaryService;
     @Mock private PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
+    @Mock private CacheManager cacheManager;
     @Mock private Acknowledgment acknowledgment;
 
     private PortfolioUpdateConsumerService consumer;
@@ -57,7 +59,8 @@ class PortfolioUpdateConsumerServiceTest {
                 portfolioService,
                 tradeProcessingService,
                 tradeSummaryService,
-                portfolioSyncInstrumentResolver);
+                portfolioSyncInstrumentResolver,
+                cacheManager);
         ReflectionTestUtils.setField(consumer, "demoPortfolioId", "demo-shared-id");
     }
 

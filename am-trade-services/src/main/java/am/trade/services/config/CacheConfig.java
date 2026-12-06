@@ -49,6 +49,15 @@ public class CacheConfig {
         @Value("${cache.portfolio-summary.expiry-minutes:5}")
         private long portfolioSummaryExpiryMinutes;
 
+        @Value("${cache.trade-read-snapshot.expiry-seconds:20}")
+        private long tradeReadSnapshotExpirySeconds;
+
+        @Value("${cache.trade-read-stale-snapshot.expiry-minutes:15}")
+        private long tradeReadStaleSnapshotExpiryMinutes;
+
+        @Value("${cache.trade-read-snapshot-version.expiry-minutes:60}")
+        private long tradeReadSnapshotVersionExpiryMinutes;
+
         @Value("${spring.data.redis.host:localhost}")
         private String redisHost;
 
@@ -110,6 +119,12 @@ public class CacheConfig {
                 cacheConfigurations.put("portfolioSummary",
                                 defaultConfig.entryTtl(Duration.ofMinutes(portfolioSummaryExpiryMinutes)));
                 cacheConfigurations.put("tradeDomainCache", defaultConfig.entryTtl(Duration.ofMinutes(10)));
+                cacheConfigurations.put("tradeReadSnapshot", defaultConfig.entryTtl(
+                                Duration.ofSeconds(Math.max(1, tradeReadSnapshotExpirySeconds))));
+                cacheConfigurations.put("tradeReadStaleSnapshot", defaultConfig.entryTtl(
+                                Duration.ofMinutes(Math.max(1, tradeReadStaleSnapshotExpiryMinutes))));
+                cacheConfigurations.put("tradeReadSnapshotVersion", defaultConfig.entryTtl(
+                                Duration.ofMinutes(Math.max(1, tradeReadSnapshotVersionExpiryMinutes))));
 
                 return RedisCacheManager.builder(redisConnectionFactory)
                                 .cacheDefaults(defaultConfig)

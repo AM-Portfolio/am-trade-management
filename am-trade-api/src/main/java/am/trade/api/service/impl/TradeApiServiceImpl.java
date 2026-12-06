@@ -28,6 +28,7 @@ import am.trade.common.models.DerivativeInfo;
 import am.trade.common.models.TradeDetails;
 import am.trade.models.enums.TradePositionType;
 import am.trade.models.enums.TradeStatus;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.publisher.TradeHoldingEventPublisher;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
 import am.trade.services.service.TradeDetailsService;
@@ -56,6 +57,12 @@ public class TradeApiServiceImpl implements TradeApiService {
     private final FavoriteFilterService favoriteFilterService;
     private final TradeHoldingEventPublisher tradeHoldingEventPublisher;
     private final PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
+    private org.springframework.cache.CacheManager cacheManager;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCacheManager(org.springframework.cache.CacheManager cacheManager) {
+        this.cacheManager = cacheManager;
+    }
 
     @Override
     public List<TradeDetails> getTradeDetailsByPortfolioAndSymbols(String portfolioId, List<String> symbols) {
@@ -138,6 +145,7 @@ public class TradeApiServiceImpl implements TradeApiService {
 
         // Save trade details and process for portfolio aggregation
         TradeDetails savedTrade = tradeDetailsService.saveTradeDetails(tradeDetails);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, tradeDetails.getUserId());
         if (savedTrade != null) {
             tradeProcessingService.applyTradesDelta(
                     List.of(savedTrade),
@@ -391,6 +399,7 @@ public class TradeApiServiceImpl implements TradeApiService {
 
         // Save and process trade
         TradeDetails savedTrade = tradeDetailsService.saveTradeDetails(tradeDetails);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, currentUserId);
         if (savedTrade != null) {
             tradeProcessingService.applyTradeUpdateDelta(originalTrade, savedTrade, savedTrade.getPortfolioId(), savedTrade.getUserId());
 
@@ -438,6 +447,7 @@ public class TradeApiServiceImpl implements TradeApiService {
 
         // Delete the trade
         tradeDetailsService.deleteByTradeId(tradeId);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
 
         // Recalculate portfolio metrics
         List<TradeDetails> remainingTrades = tradeDetailsService.findModelsByPortfolioId(existingTrade.getPortfolioId());
@@ -603,6 +613,7 @@ public class TradeApiServiceImpl implements TradeApiService {
                         savedTrades,
                         representativeTrade.getPortfolioId(),
                         representativeTrade.getUserId());
+                TradeReadSnapshotCache.invalidateUser(cacheManager, representativeTrade.getUserId());
             }
 
             return savedTrades;
@@ -1217,6 +1228,7 @@ public class TradeApiServiceImpl implements TradeApiService {
         // 3. Trigger the synchronous processing for all these trades
         // This will rebuild the PortfolioMetrics from scratch
         tradeProcessingService.processTradeDetailsWithObjects(allTrades, portfolioId, userId);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
 
         // 4. Fetch the updated portfolio to get its name
         am.trade.common.models.PortfolioModel updatedPortfolio = portfolioPersistenceService.findByPortfolioId(portfolioId)
