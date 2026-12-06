@@ -23,9 +23,11 @@ import am.trade.common.models.TradeDetails;
 import am.trade.exceptions.TradeException;
 import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.TradeDetailsService;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.cache.CacheManager;
 
 @Service
 @RequiredArgsConstructor
@@ -41,6 +43,7 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
     private final TradeApiService tradeApiService;
     private final TradeDetailsService tradeDetailsService;
     private final AmPortfolioDeleteClient amPortfolioDeleteClient;
+    private final CacheManager cacheManager;
 
     @Override
     @Transactional
@@ -153,6 +156,7 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             // do not swallow like the local-present path below (local delete already succeeded).
             try {
                 timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
+                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
             } catch (IllegalStateException e) {
                 log.error("am-portfolio sync-delete failed for portfolio-only book portfolioId={}: {}",
                         portfolioId, e.getMessage());
@@ -184,12 +188,14 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
                 trades.addAll(tradeDetailsService.findModelsByPortfolioId(portfolioId));
                 tradeDetailsService.deletePortfolioTradeSnapshot(
                         portfolioId, trades.stream().map(TradeDetails::getTradeId).toList());
+                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
             });
         }
         timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
                 portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO"));
 
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
 
         // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts

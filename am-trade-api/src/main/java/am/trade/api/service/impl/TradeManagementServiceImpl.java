@@ -160,13 +160,16 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
         synchronized (refreshExecutorLock) {
             if (snapshotRefreshExecutor == null || snapshotRefreshExecutor.isShutdown()) {
-                snapshotRefreshExecutor = Executors.newFixedThreadPool(
-                        SNAPSHOT_REFRESH_CONCURRENCY,
+                snapshotRefreshExecutor = new java.util.concurrent.ThreadPoolExecutor(
+                        SNAPSHOT_REFRESH_CONCURRENCY, SNAPSHOT_REFRESH_CONCURRENCY,
+                        0L, TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.ArrayBlockingQueue<>(32),
                         r -> {
                             Thread t = new Thread(r, "trade-snapshot-refresh-" + refreshThreadSeq.getAndIncrement());
                             t.setDaemon(true);
                             return t;
-                        });
+                        },
+                        new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
             }
             return snapshotRefreshExecutor;
         }
@@ -254,6 +257,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         } catch (Exception e) {
             log.warn("Trade read snapshot write failed: {}", e.getClass().getSimpleName());
         }
+    }
+
+    private void evictReadSnapshots(String userId) {
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
     }
 
     private static <V> V shareInFlight(
@@ -502,6 +509,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             return false;
         }
         tradeDetailsService.backfillMissingUserId(portfolioId, userId);
+        evictReadSnapshots(userId);
         return true;
     }
 
@@ -673,6 +681,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         long mfMs = 0;
         long quotesMs = 0;
         long histMs = 0;
+        boolean resolutionSucceeded = true;
 
         Map<String, String> symbolBefore = new java.util.HashMap<>();
         for (TradeDetails trade : trades) {
@@ -688,6 +697,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 portfolioSyncInstrumentResolver.resolveForSync(trades);
             }
         } catch (Exception e) {
+            resolutionSucceeded = false;
             log.warn("Symbol resolve during enrich failed: {}", e.getMessage());
         }
         resolveMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - resolveStartNs);
@@ -703,6 +713,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         if (!toPersist.isEmpty()) {
             try {
                 tradeDetailsService.saveAllTradeDetails(toPersist);
+                evictReadSnapshots(toPersist.get(0).getUserId());
                 log.info("Persisted {} ISIN/SYMBOL-resolved tickers after enrich", toPersist.size());
             } catch (Exception e) {
                 log.warn("Failed to persist resolved tickers: {}", e.getMessage());
@@ -714,7 +725,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 .collect(Collectors.toList());
 
         if (openTrades.isEmpty()) {
-            return true;
+            return resolutionSucceeded;
         }
 
         // Scheme MF: EOD NAV + schemeName from am-parser (not equity LTP).
@@ -741,7 +752,8 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols=0 resolveMs={} mfMs={} quotesMs=0 histMs=0 totalMs={}",
                     trades.size(), openTrades.size(), mfEnriched.size(), resolveMs, mfMs,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
-            return true;
+            return resolutionSucceeded && openTrades.stream().allMatch(t ->
+                    t.getCurrentPrice() != null && t.getCurrentPrice().signum() > 0);
         }
 
         // Run MF catalog lookup concurrently with equity quotes when both asset classes exist.
@@ -915,6 +927,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             if (!healZeroCost.isEmpty()) {
                 try {
                     tradeDetailsService.saveAllTradeDetails(healZeroCost);
+                    evictReadSnapshots(healZeroCost.get(0).getUserId());
                     log.info("Healed {} zero-cost imported holdings to null entry price", healZeroCost.size());
                 } catch (Exception e) {
                     log.warn("Failed to persist zero-cost entry heal: {}", e.getMessage());
@@ -928,7 +941,9 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs={} totalMs={}",
                     trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs, histMs,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
-            return true;
+            return resolutionSucceeded && equityPrices.size() == openTrades.size() - mfEnriched.size()
+                    && mfEnriched.stream().allMatch(t ->
+                            t.getCurrentPrice() != null && t.getCurrentPrice().signum() > 0);
         } catch (Exception e) {
             if (mfFuture != null && !mfFuture.isDone()) {
                 mfFuture.cancel(false);
@@ -1116,6 +1131,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         if (!toPersist.isEmpty()) {
             try {
                 tradeDetailsService.saveAllTradeDetails(toPersist);
+                evictReadSnapshots(toPersist.get(0).getUserId());
                 log.info("Persisted {} scheme MF ISIN/name heals after catalog enrich", toPersist.size());
             } catch (Exception e) {
                 log.warn("Failed to persist MF catalog heals: {}", e.getMessage());
