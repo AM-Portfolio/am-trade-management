@@ -8,64 +8,64 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.List;
 
-/**
- * Calculator for trade expectancy metrics
- */
+/** Calculator for trade expectancy metrics. */
 @Component
 public class ExpectancyCalculator implements MetricsCalculator {
 
     private static final int SCALE = 4;
     private static final RoundingMode ROUNDING_MODE = RoundingMode.HALF_UP;
-    
+
     @Override
     public BigDecimal calculate(List<TradeDetails> trades) {
         if (trades == null || trades.isEmpty()) {
             return BigDecimal.ZERO;
         }
-        
-        // Calculate win rate
-        long winCount = trades.stream()
-                .filter(t -> t.getMetrics() != null && t.getMetrics().getProfitLoss() != null && 
-                       t.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO) > 0)
+
+        long eligibleCount = trades.stream()
+                .filter(ExpectancyCalculator::hasProfitLoss)
                 .count();
-        
-        BigDecimal winProbability = BigDecimal.valueOf((double) winCount / trades.size());
-        BigDecimal lossProbability = BigDecimal.ONE.subtract(winProbability);
-        
-        // Calculate average win and loss
+        if (eligibleCount == 0) {
+            return BigDecimal.ZERO;
+        }
+
         BigDecimal totalWin = BigDecimal.ZERO;
         BigDecimal totalLoss = BigDecimal.ZERO;
-        int winCounter = 0;
-        int lossCounter = 0;
-        
+        int winCount = 0;
+        int lossCount = 0;
+
         for (TradeDetails trade : trades) {
-            if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
-                BigDecimal profitLoss = trade.getMetrics().getProfitLoss();
-                
-                if (profitLoss.compareTo(BigDecimal.ZERO) > 0) {
-                    totalWin = totalWin.add(profitLoss);
-                    winCounter++;
-                } else if (profitLoss.compareTo(BigDecimal.ZERO) < 0) {
-                    totalLoss = totalLoss.add(profitLoss.abs());
-                    lossCounter++;
-                }
+            if (!hasProfitLoss(trade)) {
+                continue;
+            }
+            BigDecimal profitLoss = trade.getMetrics().getProfitLoss();
+            if (profitLoss.signum() > 0) {
+                totalWin = totalWin.add(profitLoss);
+                winCount++;
+            } else if (profitLoss.signum() < 0) {
+                totalLoss = totalLoss.add(profitLoss.abs());
+                lossCount++;
             }
         }
-        
-        BigDecimal averageWin = winCounter > 0 ?
-                totalWin.divide(BigDecimal.valueOf(winCounter), SCALE, ROUNDING_MODE) :
-                BigDecimal.ZERO;
-        
-        BigDecimal averageLoss = lossCounter > 0 ?
-                totalLoss.divide(BigDecimal.valueOf(lossCounter), SCALE, ROUNDING_MODE) :
-                BigDecimal.ZERO;
-        
-        // Calculate expectancy
+
+        BigDecimal winProbability = BigDecimal.valueOf(winCount)
+                .divide(BigDecimal.valueOf(eligibleCount), SCALE, ROUNDING_MODE);
+        BigDecimal lossProbability = BigDecimal.valueOf(lossCount)
+                .divide(BigDecimal.valueOf(eligibleCount), SCALE, ROUNDING_MODE);
+        BigDecimal averageWin = winCount == 0 ? BigDecimal.ZERO
+                : totalWin.divide(BigDecimal.valueOf(winCount), SCALE, ROUNDING_MODE);
+        BigDecimal averageLoss = lossCount == 0 ? BigDecimal.ZERO
+                : totalLoss.divide(BigDecimal.valueOf(lossCount), SCALE, ROUNDING_MODE);
+
         return winProbability.multiply(averageWin)
                 .subtract(lossProbability.multiply(averageLoss))
                 .setScale(SCALE, ROUNDING_MODE);
     }
-    
+
+    private static boolean hasProfitLoss(TradeDetails trade) {
+        return trade != null && trade.getMetrics() != null
+                && trade.getMetrics().getProfitLoss() != null;
+    }
+
     @Override
     public String getMetricName() {
         return "Trade Expectancy";
