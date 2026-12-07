@@ -21,7 +21,7 @@ public final class TradeReadSnapshotCache {
     private TradeReadSnapshotCache() {}
 
     /**
-     * Returns the current per-user snapshot version token, failing open to {@code "0"}.
+     * Returns the current per-user snapshot version token, or null if the cache could not be read.
      */
     public static String versionForUser(CacheManager cacheManager, String userId) {
         if (cacheManager == null || userId == null || userId.isBlank()) {
@@ -36,7 +36,7 @@ public final class TradeReadSnapshotCache {
             return (version == null || version.isBlank()) ? DEFAULT_VERSION : version;
         } catch (Exception e) {
             log.warn("Trade read snapshot version lookup failed: {}", e.getClass().getSimpleName());
-            return DEFAULT_VERSION;
+            return null;
         }
     }
 

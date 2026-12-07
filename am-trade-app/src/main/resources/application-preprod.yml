@@ -31,6 +31,13 @@ server:
 # Pre-production-specific application settings
 am:
   trade:
+    # Enable shared Redis cache for holdings, calendar, and trade read snapshots.
+    # Keep an environment override for controlled rollback.
+    cache:
+      enabled: ${AM_TRADE_CACHE_ENABLED:true}
+    read-snapshot:
+      lookup-budget-ms: ${AM_TRADE_SNAPSHOT_LOOKUP_BUDGET_MS:750}
+      async-writes: ${AM_TRADE_SNAPSHOT_ASYNC_WRITES:true}
     services:
       retry:
         max-attempts: 3

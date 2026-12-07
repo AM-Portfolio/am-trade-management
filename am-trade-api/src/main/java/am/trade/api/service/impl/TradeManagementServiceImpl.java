@@ -12,6 +12,7 @@ import am.trade.services.service.PortfolioService;
 import am.trade.services.service.TradeDetailsService;
 import am.trade.services.service.impl.TradeProcessingServiceImpl;
 import am.trade.api.service.TradeManagementService;
+import am.trade.api.service.TradeValuation;
 import am.trade.api.client.MarketDataApiClient;
 import am.trade.api.client.MutualFundNavClient;
 import am.trade.api.client.MutualFundNavMark;
@@ -64,12 +65,19 @@ import java.util.IdentityHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -92,6 +100,12 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     private volatile Executor historicalCloseExecutor;
     private volatile ExecutorService fallbackHistoricalExecutor;
     private volatile ExecutorService snapshotRefreshExecutor;
+    private final ExecutorService snapshotLookupExecutor = new ThreadPoolExecutor(
+            0, 16, 30L, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+                Thread thread = new Thread(task, "trade-snapshot-lookup");
+                thread.setDaemon(true);
+                return thread;
+            });
     private Clock clock = Clock.systemUTC();
 
     @Value("${am.trade.market-data.nse-holidays:}")
@@ -99,6 +113,12 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     @Value("${am.trade.read-snapshot.swr-enabled:true}")
     private boolean swrEnabled = true;
+
+    @Value("${am.trade.read-snapshot.lookup-budget-ms:0}")
+    private long snapshotLookupBudgetMs;
+
+    @Value("${am.trade.read-snapshot.async-writes:false}")
+    private boolean asyncSnapshotWrites;
 
     @Autowired(required = false)
     @Qualifier("tradeHistoricalCloseExecutor")
@@ -143,6 +163,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     @PreDestroy
     void shutdownFallbackExecutor() {
+        snapshotLookupExecutor.shutdownNow();
         ExecutorService pool = this.fallbackHistoricalExecutor;
         if (pool != null) {
             pool.shutdown();
@@ -222,6 +243,46 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     private record CachedTradePage(List<TradeDetails> content, long totalElements) {}
 
+    private record SnapshotLookup<T>(String key, T value, boolean stale) {}
+
+    private <T> SnapshotLookup<T> lookupSnapshot(String userId, String keyPrefix, String keySuffix,
+            Function<String, T> decoder) {
+        Supplier<SnapshotLookup<T>> lookup = () -> {
+            String version = TradeReadSnapshotCache.versionForUser(cacheManager, userId);
+            if (version == null) return null;
+
+            String key = keyPrefix + version + keySuffix;
+            String fresh = readSnapshot(TradeReadSnapshotCache.SNAPSHOT_CACHE, key, "fresh");
+            T value = fresh == null ? null : decoder.apply(fresh);
+            if (value != null || !swrEnabled) return new SnapshotLookup<>(key, value, false);
+
+            String stale = readSnapshot(TradeReadSnapshotCache.STALE_SNAPSHOT_CACHE, key, "stale");
+            value = stale == null ? null : decoder.apply(stale);
+            return new SnapshotLookup<>(key, value, value != null);
+        };
+        if (snapshotLookupBudgetMs <= 0) return lookup.get();
+
+        Future<SnapshotLookup<T>> pending;
+        try {
+            pending = snapshotLookupExecutor.submit(lookup::get);
+        } catch (RejectedExecutionException e) {
+            log.debug("Trade snapshot lookup workers busy, loading from database");
+            return null;
+        }
+        try {
+            return pending.get(snapshotLookupBudgetMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            log.warn("Trade snapshot lookup exceeded {} ms, loading from database", snapshotLookupBudgetMs);
+        } catch (ExecutionException e) {
+            log.warn("Trade snapshot lookup failed: {}", e.getCause().getClass().getSimpleName());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            if (!pending.isDone()) pending.cancel(true);
+        }
+        return null;
+    }
+
     private String readSnapshot(String cacheName, String key, String label) {
         long startNs = System.nanoTime();
         try {
@@ -241,11 +302,21 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
 
     private void writeSnapshot(String key, Object value) {
+        if (key == null || cacheManager == null) return;
         try {
             String serialized = objectMapper.writeValueAsString(value);
-            if (cacheManager == null) {
-                return;
+            if (asyncSnapshotWrites) {
+                getSnapshotRefreshExecutor().execute(() -> storeSnapshot(key, serialized));
+            } else {
+                storeSnapshot(key, serialized);
             }
+        } catch (Exception e) {
+            log.warn("Trade read snapshot write failed: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    private void storeSnapshot(String key, String serialized) {
+        try {
             Cache freshCache = cacheManager.getCache(TradeReadSnapshotCache.SNAPSHOT_CACHE);
             if (freshCache != null) {
                 freshCache.put(key, serialized);
@@ -339,18 +410,25 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     @Override
     public Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId) {
-        LocalDateTime startOfDay = date.atStartOfDay();
-        LocalDateTime endOfDay = date.plusDays(1).atStartOfDay().minusNanos(1);
+        return getTradeDetailsByDay(date, portfolioId, true);
+    }
 
-        return getTradeDetailsByDateTimeRange(startOfDay, endOfDay, portfolioId);
+    @Override
+    public Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId, boolean includeLivePrices) {
+        return getTradeDetailsByDateRange(date, date, portfolioId, includeLivePrices);
     }
 
     @Override
     public Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId) {
+        return getTradeDetailsByMonth(year, month, portfolioId, true);
+    }
+
+    @Override
+    public Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId, boolean includeLivePrices) {
         LocalDate startDate = LocalDate.of(year, month, 1);
         LocalDate endDate = startDate.plusMonths(1).minusDays(1);
 
-        return getTradeDetailsByDateRange(startDate, endDate, portfolioId);
+        return getTradeDetailsByDateRange(startDate, endDate, portfolioId, includeLivePrices);
     }
 
     @Override
@@ -410,40 +488,26 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
 
     private Map<String, List<TradeDetails>> getTradeDetailsByDateTimeRange(LocalDateTime startDateTime,
-            LocalDateTime endDateTime, String portfolioId) {
-        return getTradeDetailsByDateTimeRange(startDateTime, endDateTime, portfolioId, true);
-    }
-
-    private Map<String, List<TradeDetails>> getTradeDetailsByDateTimeRange(LocalDateTime startDateTime,
             LocalDateTime endDateTime, String portfolioId, boolean includeLivePrices) {
         String userId = com.am.security.context.UserContext.getUserIdOrThrow();
         log.info("Filtering trades for user {} between {} and {}", userId, startDateTime, endDateTime);
-        String snapshotVersion = TradeReadSnapshotCache.versionForUser(cacheManager, userId);
-        String snapshotKey = "calendar|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|" + snapshotVersion + "|"
-                + (portfolioId == null ? "" : portfolioId) + "|" + startDateTime + "|" + endDateTime;
-        String snapshot = readSnapshot(TradeReadSnapshotCache.SNAPSHOT_CACHE, snapshotKey, "fresh");
-        if (snapshot != null) {
-            Map<String, List<TradeDetails>> decoded = decodeCalendarSnapshot(snapshot);
-            if (decoded != null) {
-                return decoded;
-            }
+        var snapshot = lookupSnapshot(userId,
+                "calendar|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|",
+                "|" + (portfolioId == null ? "" : portfolioId) + "|" + startDateTime + "|" + endDateTime,
+                this::decodeCalendarSnapshot);
+        if (snapshot == null) {
+            return computeAndCacheCalendarRange(userId, null, startDateTime, endDateTime, portfolioId, includeLivePrices);
         }
-        if (swrEnabled) {
-            String staleSnapshot = readSnapshot(TradeReadSnapshotCache.STALE_SNAPSHOT_CACHE, snapshotKey, "stale");
-            if (staleSnapshot != null) {
-                Map<String, List<TradeDetails>> decoded = decodeCalendarSnapshot(staleSnapshot);
-                if (decoded != null) {
-                    triggerBackgroundRefresh(snapshotKey, userId,
-                                    () -> shareInFlight(inFlightCalendars, snapshotKey,
-                                    () -> computeAndCacheCalendarRange(
-                                            userId, snapshotKey, startDateTime, endDateTime, portfolioId, includeLivePrices)));
-                    return decoded;
-                }
-            }
-        }
-
-        return shareInFlight(inFlightCalendars, snapshotKey,
+        String snapshotKey = snapshot.key();
+        Supplier<Map<String, List<TradeDetails>>> load = () -> shareInFlight(inFlightCalendars, snapshotKey,
                 () -> computeAndCacheCalendarRange(userId, snapshotKey, startDateTime, endDateTime, portfolioId, includeLivePrices));
+        if (snapshot.value() != null) {
+            if (snapshot.stale()) {
+                triggerBackgroundRefresh(snapshotKey, userId, load::get);
+            }
+            return snapshot.value();
+        }
+        return load.get();
     }
 
     private Map<String, List<TradeDetails>> computeAndCacheCalendarRange(
@@ -522,8 +586,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         if (portfolio.isEmpty() || !userId.equals(portfolio.get().getOwnerId())) {
             return false;
         }
-        tradeDetailsService.backfillMissingUserId(portfolioId, userId);
-        evictReadSnapshots(userId);
+        long updated = tradeDetailsService.backfillMissingUserId(portfolioId, userId);
+        if (updated > 0) {
+            evictReadSnapshots(userId);
+        }
         return true;
     }
 
@@ -603,33 +669,25 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                         org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.DESC, "entryInfo.timestamp")
                                 .and(org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.ASC, "tradeId")));
 
-        String snapshotVersion = TradeReadSnapshotCache.versionForUser(cacheManager, userId);
-        String snapshotKey = "holdings|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|" + snapshotVersion + "|" + portfolioId + "|"
-                + effectivePageable.getPageNumber() + "|" + effectivePageable.getPageSize() + "|"
-                + effectivePageable.getSort() + "|" + String.join(",", cleanSymbols.stream().sorted().toList());
-        String snapshot = readSnapshot(TradeReadSnapshotCache.SNAPSHOT_CACHE, snapshotKey, "fresh");
-        if (snapshot != null) {
-            CachedTradePage decoded = decodeHoldingsSnapshot(snapshot);
-            if (decoded != null) {
-                return new PageImpl<>(decoded.content(), effectivePageable, decoded.totalElements());
-            }
-        }
-        if (swrEnabled) {
-            String staleSnapshot = readSnapshot(TradeReadSnapshotCache.STALE_SNAPSHOT_CACHE, snapshotKey, "stale");
-            if (staleSnapshot != null) {
-                CachedTradePage decoded = decodeHoldingsSnapshot(staleSnapshot);
-                if (decoded != null) {
-                    triggerBackgroundRefresh(snapshotKey, userId,
-                            () -> shareInFlight(inFlightHoldings, snapshotKey,
-                                    () -> computeAndCacheHoldingsPage(
-                                            userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable, includeLivePrices)));
-                    return new PageImpl<>(decoded.content(), effectivePageable, decoded.totalElements());
-                }
-            }
-        }
-
-        CachedTradePage result = shareInFlight(inFlightHoldings, snapshotKey,
+        var snapshot = lookupSnapshot(userId,
+                "holdings|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|",
+                "|" + portfolioId + "|" + effectivePageable.getPageNumber() + "|" + effectivePageable.getPageSize()
+                        + "|" + effectivePageable.getSort() + "|" + String.join(",", cleanSymbols.stream().sorted().toList()),
+                this::decodeHoldingsSnapshot);
+        String snapshotKey = snapshot == null ? null : snapshot.key();
+        Supplier<CachedTradePage> load = () -> shareInFlight(inFlightHoldings, snapshotKey,
                 () -> computeAndCacheHoldingsPage(userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable, includeLivePrices));
+        CachedTradePage result;
+        if (snapshot == null) {
+            result = computeAndCacheHoldingsPage(userId, null, portfolioId, cleanSymbols, effectivePageable, includeLivePrices);
+        } else if (snapshot.value() == null) {
+            result = load.get();
+        } else {
+            if (snapshot.stale()) {
+                triggerBackgroundRefresh(snapshotKey, userId, load::get);
+            }
+            result = snapshot.value();
+        }
         return new PageImpl<>(result.content(), effectivePageable, result.totalElements());
     }
 
@@ -700,6 +758,27 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
 
     private boolean enrichWithLivePrices(List<TradeDetails> trades, boolean completePortfolio) {
+        return enrichWithLivePrices(trades, completePortfolio, true);
+    }
+
+    @Override
+    public List<TradeValuation> getOpenTradeValuations(List<String> tradeIds) {
+        String userId = com.am.security.context.UserContext.getUserIdOrThrow();
+        List<TradeDetails> trades = tradeDetailsService.findOpenModelsByUserIdAndTradeIds(
+                userId, tradeIds.stream().distinct().toList());
+        enrichWithLivePrices(trades, false, false);
+        return trades.stream()
+                .filter(trade -> trade.getMetrics() != null && trade.getCurrentPrice() != null
+                        && trade.getCurrentPrice().signum() > 0)
+                .map(trade -> {
+                    var metrics = trade.getMetrics();
+                    return new TradeValuation(trade.getTradeId(), trade.getCurrentPrice(),
+                            metrics.getProfitLoss(), metrics.getProfitLossPercentage(), metrics.getTodayProfitLoss(),
+                            metrics.getTodayProfitLossPercentage(), metrics.getUnrealizedBasis());
+                }).toList();
+    }
+
+    private boolean enrichWithLivePrices(List<TradeDetails> trades, boolean completePortfolio, boolean persistRepairs) {
         if (trades == null || trades.isEmpty()) {
             return true;
         }
@@ -737,7 +816,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     return before == null ? after != null : !before.equalsIgnoreCase(after);
                 })
                 .collect(Collectors.toList());
-        if (!toPersist.isEmpty()) {
+        if (persistRepairs && !toPersist.isEmpty()) {
             try {
                 tradeDetailsService.saveAllTradeDetails(toPersist);
                 evictReadSnapshots(toPersist.get(0).getUserId());
@@ -771,7 +850,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
         if (symbols.isEmpty()) {
             long mfStartNs = System.nanoTime();
-            List<TradeDetails> mfEnriched = applySchemeMfCatalog(mfCandidates);
+            List<TradeDetails> mfEnriched = applySchemeMfCatalog(mfCandidates, persistRepairs);
             mfMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs);
             if (completePortfolio && !mfEnriched.isEmpty()) {
                 refreshPortfolioTotalValues(openTrades);
@@ -794,7 +873,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     com.am.security.context.UserContext.setToken(authToken);
                 }
                 try {
-                    return applySchemeMfCatalog(mfCandidates);
+                    return applySchemeMfCatalog(mfCandidates, persistRepairs);
                 } finally {
                     mfElapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs));
                     if (authToken != null && !authToken.isBlank()) {
@@ -911,7 +990,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 if (!isUsablePrior(previousClose, currentPrc)) {
                     previousClose = historicalCloses.getOrDefault(previousDate, Map.of()).get(cleanSymbol);
                 }
-                if (isUsablePrior(previousClose, currentPrc)) {
+                if (previousClose != null && Double.isFinite(previousClose) && previousClose > 0) {
                     BigDecimal prev = BigDecimal.valueOf(previousClose);
                     BigDecimal dayPerUnit = currentPrc.subtract(prev);
                     if (am.trade.models.enums.TradePositionType.SHORT.equals(trade.getTradePositionType())) {
@@ -951,7 +1030,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 }
             });
 
-            if (!healZeroCost.isEmpty()) {
+            if (persistRepairs && !healZeroCost.isEmpty()) {
                 try {
                     tradeDetailsService.saveAllTradeDetails(healZeroCost);
                     evictReadSnapshots(healZeroCost.get(0).getUserId());
@@ -1008,7 +1087,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
      *
      * @return trades that received catalog handling (skip equity quotes for these)
      */
-    private List<TradeDetails> applySchemeMfCatalog(List<TradeDetails> mfTrades) {
+    private List<TradeDetails> applySchemeMfCatalog(List<TradeDetails> mfTrades, boolean persistRepairs) {
         if (mfTrades == null || mfTrades.isEmpty()) {
             return List.of();
         }
@@ -1155,7 +1234,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
         }
 
-        if (!toPersist.isEmpty()) {
+        if (persistRepairs && !toPersist.isEmpty()) {
             try {
                 tradeDetailsService.saveAllTradeDetails(toPersist);
                 evictReadSnapshots(toPersist.get(0).getUserId());

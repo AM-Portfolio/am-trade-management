@@ -91,6 +91,8 @@ public interface TradeDetailsService {
      * @return List of trade details matching the provided IDs
      */
     List<TradeDetails> findModelsByTradeIds(List<String> tradeIds);
+
+    List<TradeDetails> findOpenModelsByUserIdAndTradeIds(String userId, List<String> tradeIds);
     
     /**
      * Find trade details by portfolio IDs and entry timestamp between given dates

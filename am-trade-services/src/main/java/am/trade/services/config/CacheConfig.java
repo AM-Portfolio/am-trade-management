@@ -64,6 +64,9 @@ public class CacheConfig {
         @Value("${spring.data.redis.port:6379}")
         private int redisPort;
 
+        @Value("${spring.data.redis.username:}")
+        private String redisUsername;
+
         @Value("${spring.data.redis.password:}")
         private String redisPassword;
 
@@ -78,6 +81,10 @@ public class CacheConfig {
                 RedisStandaloneConfiguration redisConfig = new RedisStandaloneConfiguration();
                 redisConfig.setHostName(redisHost);
                 redisConfig.setPort(redisPort);
+
+                if (redisUsername != null && !redisUsername.isBlank()) {
+                        redisConfig.setUsername(redisUsername);
+                }
 
                 if (redisPassword != null && !redisPassword.isBlank()) {
                         redisConfig.setPassword(redisPassword);

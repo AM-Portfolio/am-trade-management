@@ -297,6 +297,13 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         log.info("Found {} trades out of {} requested IDs", tradeDetails.size(), tradeIds.size());
         return tradeDetails;
     }
+
+    @Override
+    public List<TradeDetails> findOpenModelsByUserIdAndTradeIds(String userId, List<String> tradeIds) {
+        return tradeDetailsRepository.findByUserIdAndStatusAndTradeIdIn(userId, TradeStatus.OPEN, tradeIds).stream()
+                .map(tradeDetailsMapper::toTradeDetails)
+                .toList();
+    }
     
     @Override
     public List<TradeDetails> findByPortfolioIdInAndEntryInfoTimestampBetween(List<String> portfolioIds, LocalDateTime startDate, LocalDateTime endDate) {

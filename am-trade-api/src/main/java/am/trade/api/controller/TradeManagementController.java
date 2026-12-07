@@ -64,10 +64,11 @@ public class TradeManagementController {
     @GetMapping("/calendar/day")
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByDay(
             @Parameter(description = "Date to retrieve trade details for (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         log.info("Fetching trade details for date: {} and portfolio: {}", date, portfolioId);
-        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDay(date, portfolioId);
+        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDay(date, portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 
@@ -89,11 +90,12 @@ public class TradeManagementController {
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByMonth(
             @Parameter(description = "Year") @RequestParam int year,
             @Parameter(description = "Month (1-12)") @RequestParam int month,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         log.info("Fetching trade details for year: {}, month: {} and portfolio: {}", year, month, portfolioId);
         Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByMonth(year, month,
-                portfolioId);
+                portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 

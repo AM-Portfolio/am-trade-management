@@ -2,9 +2,11 @@ package am.trade.api.config;
 
 import am.trade.api.controller.PortfolioSummaryController;
 import am.trade.api.controller.TradeManagementController;
+import am.trade.api.controller.TradeControllerV2;
 import am.trade.api.client.AmPortfolioDemoClient;
 import am.trade.api.service.TradeApiService;
 import am.trade.api.service.TradeManagementService;
+import am.trade.api.service.TradeValuation;
 import am.trade.api.service.impl.PortfolioSummaryServiceImpl;
 import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.EntryExitInfo;
@@ -18,6 +20,7 @@ import org.springdoc.core.configuration.SpringDocConfiguration;
 import org.springdoc.core.properties.SpringDocConfigProperties;
 import org.springdoc.webmvc.core.configuration.SpringDocWebMvcConfiguration;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -27,19 +30,21 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(controllers = {PortfolioSummaryController.class, TradeManagementController.class},
+@WebMvcTest(controllers = {PortfolioSummaryController.class, TradeManagementController.class, TradeControllerV2.class},
         properties = "springdoc.api-docs.path=/api-docs")
 @ContextConfiguration(classes = {
         PortfolioSummaryController.class, PortfolioSummaryServiceImpl.class,
-        TradeManagementController.class, GlobalExceptionHandler.class
+        TradeManagementController.class, TradeControllerV2.class, GlobalExceptionHandler.class
 })
 @ImportAutoConfiguration({
         SpringDocConfiguration.class, SpringDocConfigProperties.class, SpringDocWebMvcConfiguration.class
@@ -70,7 +75,27 @@ class TradeOpenApiTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.openapi").isString())
                 .andExpect(jsonPath("$.paths['/v1/portfolio-summary/{portfolioId}/performance'].get").exists())
-                .andExpect(jsonPath("$.paths['/v1/trades/calendar/latest-activity'].get").exists());
+                .andExpect(jsonPath("$.paths['/v1/trades/calendar/latest-activity'].get").exists())
+                .andExpect(jsonPath("$.paths['/v2/trades/valuations'].post").exists());
+    }
+
+    @Test
+    void openTradeValuationsReturnsCompactMarksAndRejectsEmptyBatches() throws Exception {
+        when(tradeManagementService.getOpenTradeValuations(List.of("fixture"))).thenReturn(List.of(
+                new TradeValuation("fixture", new BigDecimal("110"), new BigDecimal("200"),
+                        null, new BigDecimal("100"), null, "COST")));
+
+        mvc.perform(post("/v2/trades/valuations").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tradeIds\":[\"fixture\"]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].tradeId").value("fixture"))
+                .andExpect(jsonPath("$[0].currentPrice").value(110))
+                .andExpect(jsonPath("$[0].profitLoss").value(200))
+                .andExpect(jsonPath("$[0].todayProfitLoss").value(100));
+
+        mvc.perform(post("/v2/trades/valuations").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"tradeIds\":[]}"))
+                .andExpect(status().isBadRequest());
     }
 
     @Test

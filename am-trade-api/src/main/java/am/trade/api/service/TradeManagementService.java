@@ -19,6 +19,8 @@ import java.util.Optional;
 public interface TradeManagementService {
 
     Optional<CalendarLatestActivity> getLatestCalendarActivity(String portfolioId);
+
+    List<TradeValuation> getOpenTradeValuations(List<String> tradeIds);
     
     /**
      * Get trade details for a specific day grouped by portfolio
@@ -28,6 +30,8 @@ public interface TradeManagementService {
      * @return Map of portfolio IDs to their trade details for the specified day
      */
     Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId);
+
+    Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId, boolean includeLivePrices);
     
     /**
      * Get trade details for a specific month grouped by portfolio
@@ -38,6 +42,8 @@ public interface TradeManagementService {
      * @return Map of portfolio IDs to their trade details for the specified month
      */
     Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId);
+
+    Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId, boolean includeLivePrices);
     
     /**
      * Get trade details for a specific quarter grouped by portfolio

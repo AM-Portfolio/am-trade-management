@@ -23,6 +23,7 @@ import org.springframework.cache.CacheManager;
 import org.springframework.cache.concurrent.ConcurrentMapCache;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.LocalDate;
 import java.math.BigDecimal;
@@ -88,6 +89,75 @@ class TradeReadSnapshotTests {
     }
 
     @Test
+    void calendarFallsBackWithoutWaitingForBlockedVersionLookup() throws Exception {
+        TradeDetailsService details = mock(TradeDetailsService.class);
+        CacheManager caches = mock(CacheManager.class);
+        Cache versions = mock(Cache.class);
+        when(caches.getCache(TradeReadSnapshotCache.VERSION_CACHE)).thenReturn(versions);
+        CountDownLatch lookupStarted = new CountDownLatch(1);
+        CountDownLatch releaseLookup = new CountDownLatch(1);
+        when(versions.get("user-a", String.class)).thenAnswer(invocation -> {
+            lookupStarted.countDown();
+            releaseLookup.await(5, TimeUnit.SECONDS);
+            return "known-version";
+        });
+        when(details.findByUserIdAndPortfolioIdAndEntryInfoTimestampBetween(
+                eq("user-a"), eq("portfolio"), any(), any())).thenReturn(List.of(closedTrade()));
+        var service = service(details, caches);
+        ReflectionTestUtils.setField(service, "snapshotLookupBudgetMs", 250L);
+
+        try {
+            var response = requestCalendar(service);
+            assertTrue(lookupStarted.await(2, TimeUnit.SECONDS));
+            assertEquals(1, response.get(2, TimeUnit.SECONDS));
+        } finally {
+            releaseLookup.countDown();
+            service.shutdownFallbackExecutor();
+        }
+    }
+
+    @Test
+    void calendarReturnsWhileSnapshotWriteIsBlocked() throws Exception {
+        TradeDetailsService details = mock(TradeDetailsService.class);
+        CacheManager caches = mock(CacheManager.class);
+        Cache fresh = mock(Cache.class);
+        when(caches.getCache(TradeReadSnapshotCache.SNAPSHOT_CACHE)).thenReturn(fresh);
+        CountDownLatch writeStarted = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            writeStarted.countDown();
+            releaseWrite.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(fresh).put(any(), any());
+        when(details.findByUserIdAndPortfolioIdAndEntryInfoTimestampBetween(
+                eq("user-a"), eq("portfolio"), any(), any())).thenReturn(List.of(closedTrade()));
+        var service = service(details, caches);
+        ReflectionTestUtils.setField(service, "asyncSnapshotWrites", true);
+
+        try {
+            var response = requestCalendar(service);
+            assertTrue(writeStarted.await(2, TimeUnit.SECONDS));
+            assertEquals(1, response.get(2, TimeUnit.SECONDS));
+        } finally {
+            releaseWrite.countDown();
+            service.shutdownFallbackExecutor();
+        }
+    }
+
+    private static CompletableFuture<Integer> requestCalendar(TradeManagementServiceImpl service) {
+        LocalDate date = LocalDate.of(2026, 12, 1);
+        return CompletableFuture.supplyAsync(() -> {
+            UserContext.setUserId("user-a");
+            try {
+                return service.getTradeDetailsByDateRange(date, date, "portfolio", false)
+                        .get("portfolio").size();
+            } finally {
+                UserContext.clear();
+            }
+        });
+    }
+
+    @Test
     void cacheFailureFallsBackToOriginalHoldingsRead() {
         TradeDetailsService details = mock(TradeDetailsService.class);
         CacheManager caches = mock(CacheManager.class);
@@ -136,6 +206,60 @@ class TradeReadSnapshotTests {
             assertEquals(new BigDecimal("200.0"), cached.getProfitLoss());
         }
         verify(market, times(1)).getQuotes(List.of("INFY"));
+    }
+
+    @Test
+    void openValuationsBatchOnlyReadsTheCallerAndKeepsShortPnlSigned() {
+        TradeDetailsService details = mock(TradeDetailsService.class);
+        MarketDataApiClient market = mock(MarketDataApiClient.class);
+        var service = new TradeManagementServiceImpl(details, mock(PortfolioRepository.class), null, null,
+                mock(AppLogger.class), market, new ValidationUtils(), null, null, null,
+                new ObjectMapper().findAndRegisterModules());
+        TradeDetails trade = TradeDetails.builder().tradeId("short").portfolioId("portfolio")
+                .symbol("INFY").status(TradeStatus.OPEN).tradePositionType(TradePositionType.SHORT)
+                .entryInfo(EntryExitInfo.builder().quantity(10).price(new BigDecimal("130")).build())
+                .build();
+        when(details.findOpenModelsByUserIdAndTradeIds("user-a", List.of("short", "other-user")))
+                .thenReturn(List.of(trade));
+        when(market.getQuotes(List.of("INFY"))).thenReturn(Map.of("INFY",
+                MarketDataResponse.builder().lastPrice(110.0).previousClose(100.0).build()));
+
+        try (var user = mockStatic(UserContext.class)) {
+            user.when(UserContext::getUserIdOrThrow).thenReturn("user-a");
+            var valuations = service.getOpenTradeValuations(List.of("short", "other-user", "short"));
+            assertEquals(1, valuations.size());
+            assertEquals("short", valuations.get(0).tradeId());
+            assertEquals(new BigDecimal("110.0"), valuations.get(0).currentPrice());
+            assertEquals(new BigDecimal("200.0"), valuations.get(0).profitLoss());
+            assertEquals(new BigDecimal("-100.0"), valuations.get(0).todayProfitLoss());
+        }
+        verify(details).findOpenModelsByUserIdAndTradeIds("user-a", List.of("short", "other-user"));
+        verifyNoMoreInteractions(details);
+    }
+
+    @Test
+    void historicalCloseCanConfirmAnUnchangedSession() {
+        TradeDetailsService details = mock(TradeDetailsService.class);
+        MarketDataApiClient market = mock(MarketDataApiClient.class);
+        var service = new TradeManagementServiceImpl(details, mock(PortfolioRepository.class), null, null,
+                mock(AppLogger.class), market, new ValidationUtils(), null, null, null,
+                new ObjectMapper().findAndRegisterModules());
+        TradeDetails trade = TradeDetails.builder().tradeId("flat").symbol("INFY")
+                .status(TradeStatus.OPEN).tradePositionType(TradePositionType.LONG)
+                .entryInfo(EntryExitInfo.builder().quantity(10).price(new BigDecimal("90")).build()).build();
+        when(details.findOpenModelsByUserIdAndTradeIds("user-a", List.of("flat"))).thenReturn(List.of(trade));
+        when(market.getQuotes(List.of("INFY"))).thenReturn(Map.of("INFY",
+                MarketDataResponse.builder().lastPrice(110.0).previousClose(110.0).build()));
+        when(market.getClosesOnOrBefore(eq(List.of("INFY")), any(LocalDate.class))).thenReturn(Map.of("INFY", 110.0));
+
+        try (var user = mockStatic(UserContext.class)) {
+            user.when(UserContext::getUserIdOrThrow).thenReturn("user-a");
+            var valuation = service.getOpenTradeValuations(List.of("flat")).get(0);
+            assertNotNull(valuation.todayProfitLoss());
+            assertEquals(0, valuation.todayProfitLoss().signum());
+        } finally {
+            service.shutdownFallbackExecutor();
+        }
     }
 
     @Test

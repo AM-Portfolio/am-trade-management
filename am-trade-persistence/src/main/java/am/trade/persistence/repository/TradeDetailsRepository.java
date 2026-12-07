@@ -101,6 +101,8 @@ public interface TradeDetailsRepository extends MongoRepository<TradeDetailsEnti
     
     @Query("{'tradeId': {$in: ?0}}")
     List<TradeDetailsEntity> findByTradeIdIn(List<String> tradeIds);
+
+    List<TradeDetailsEntity> findByUserIdAndStatusAndTradeIdIn(String userId, TradeStatus status, List<String> tradeIds);
     
     /**
      * Find all trade details belonging to a specific user
