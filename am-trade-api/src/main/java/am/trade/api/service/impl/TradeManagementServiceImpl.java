@@ -379,10 +379,16 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     @Override
     public Map<String, List<TradeDetails>> getTradeDetailsByDateRange(LocalDate startDate, LocalDate endDate,
             String portfolioId) {
+        return getTradeDetailsByDateRange(startDate, endDate, portfolioId, true);
+    }
+
+    @Override
+    public Map<String, List<TradeDetails>> getTradeDetailsByDateRange(LocalDate startDate, LocalDate endDate,
+            String portfolioId, boolean includeLivePrices) {
         LocalDateTime startDateTime = startDate.atStartOfDay();
         LocalDateTime endDateTime = endDate.plusDays(1).atStartOfDay().minusNanos(1);
 
-        return getTradeDetailsByDateTimeRange(startDateTime, endDateTime, portfolioId);
+        return getTradeDetailsByDateTimeRange(startDateTime, endDateTime, portfolioId, includeLivePrices);
     }
 
     private Map<String, List<TradeDetails>> decodeCalendarSnapshot(String snapshot) {
@@ -405,10 +411,15 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     private Map<String, List<TradeDetails>> getTradeDetailsByDateTimeRange(LocalDateTime startDateTime,
             LocalDateTime endDateTime, String portfolioId) {
+        return getTradeDetailsByDateTimeRange(startDateTime, endDateTime, portfolioId, true);
+    }
+
+    private Map<String, List<TradeDetails>> getTradeDetailsByDateTimeRange(LocalDateTime startDateTime,
+            LocalDateTime endDateTime, String portfolioId, boolean includeLivePrices) {
         String userId = com.am.security.context.UserContext.getUserIdOrThrow();
         log.info("Filtering trades for user {} between {} and {}", userId, startDateTime, endDateTime);
         String snapshotVersion = TradeReadSnapshotCache.versionForUser(cacheManager, userId);
-        String snapshotKey = "calendar|" + userId + "|" + snapshotVersion + "|"
+        String snapshotKey = "calendar|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|" + snapshotVersion + "|"
                 + (portfolioId == null ? "" : portfolioId) + "|" + startDateTime + "|" + endDateTime;
         String snapshot = readSnapshot(TradeReadSnapshotCache.SNAPSHOT_CACHE, snapshotKey, "fresh");
         if (snapshot != null) {
@@ -423,21 +434,21 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 Map<String, List<TradeDetails>> decoded = decodeCalendarSnapshot(staleSnapshot);
                 if (decoded != null) {
                     triggerBackgroundRefresh(snapshotKey, userId,
-                            () -> shareInFlight(inFlightCalendars, snapshotKey,
+                                    () -> shareInFlight(inFlightCalendars, snapshotKey,
                                     () -> computeAndCacheCalendarRange(
-                                            userId, snapshotKey, startDateTime, endDateTime, portfolioId)));
+                                            userId, snapshotKey, startDateTime, endDateTime, portfolioId, includeLivePrices)));
                     return decoded;
                 }
             }
         }
 
         return shareInFlight(inFlightCalendars, snapshotKey,
-                () -> computeAndCacheCalendarRange(userId, snapshotKey, startDateTime, endDateTime, portfolioId));
+                () -> computeAndCacheCalendarRange(userId, snapshotKey, startDateTime, endDateTime, portfolioId, includeLivePrices));
     }
 
     private Map<String, List<TradeDetails>> computeAndCacheCalendarRange(
             String userId, String snapshotKey, LocalDateTime startDateTime,
-            LocalDateTime endDateTime, String portfolioId) {
+            LocalDateTime endDateTime, String portfolioId, boolean includeLivePrices) {
         List<TradeDetails> trades;
         long dbStartNs = System.nanoTime();
         // If portfolio ID is provided, filter by it
@@ -460,7 +471,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         log.info("Retained {} trades after date filtering", trades.size());
 
         long enrichStartNs = System.nanoTime();
-        boolean enriched = enrichWithLivePrices(trades);
+        boolean enriched = includeLivePrices && enrichWithLivePrices(trades);
         log.info("[tradeRead] kind=calendar rows={} dbMs={} enrichMs={} cacheable={}",
                 trades.size(), dbMs,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - enrichStartNs), enriched);
@@ -470,7 +481,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 .collect(Collectors.groupingBy(
                         TradeDetails::getPortfolioId,
                         Collectors.toList()));
-        if (enriched && !result.isEmpty()) writeSnapshot(snapshotKey, result);
+        // Cache the database result even when one live-price provider is slow
+        // or unavailable. The read path must not turn a partial enrichment
+        // into a cache miss on every subsequent calendar load.
+        if (!result.isEmpty()) writeSnapshot(snapshotKey, result);
         return result;
     }
 
@@ -557,6 +571,17 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
     @Override
     public Page<TradeDetails> getTradesBySymbolsPage(String portfolioId, List<String> symbols, Pageable pageable) {
+        return getTradesBySymbolsPageInternal(portfolioId, symbols, pageable, true);
+    }
+
+    @Override
+    public Page<TradeDetails> getTradesBySymbolsPageWithoutLivePrices(
+            String portfolioId, List<String> symbols, Pageable pageable) {
+        return getTradesBySymbolsPageInternal(portfolioId, symbols, pageable, false);
+    }
+
+    private Page<TradeDetails> getTradesBySymbolsPageInternal(
+            String portfolioId, List<String> symbols, Pageable pageable, boolean includeLivePrices) {
         String userId = com.am.security.context.UserContext.getUserIdOrThrow();
         log.info("Fetching paginated trades for user: {} portfolio: {} filtered by symbols: {}", userId, portfolioId, symbols);
 
@@ -579,7 +604,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                                 .and(org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Direction.ASC, "tradeId")));
 
         String snapshotVersion = TradeReadSnapshotCache.versionForUser(cacheManager, userId);
-        String snapshotKey = "holdings|" + userId + "|" + snapshotVersion + "|" + portfolioId + "|"
+        String snapshotKey = "holdings|" + (includeLivePrices ? "live" : "fast") + "|" + userId + "|" + snapshotVersion + "|" + portfolioId + "|"
                 + effectivePageable.getPageNumber() + "|" + effectivePageable.getPageSize() + "|"
                 + effectivePageable.getSort() + "|" + String.join(",", cleanSymbols.stream().sorted().toList());
         String snapshot = readSnapshot(TradeReadSnapshotCache.SNAPSHOT_CACHE, snapshotKey, "fresh");
@@ -597,20 +622,20 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     triggerBackgroundRefresh(snapshotKey, userId,
                             () -> shareInFlight(inFlightHoldings, snapshotKey,
                                     () -> computeAndCacheHoldingsPage(
-                                            userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable)));
+                                            userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable, includeLivePrices)));
                     return new PageImpl<>(decoded.content(), effectivePageable, decoded.totalElements());
                 }
             }
         }
 
         CachedTradePage result = shareInFlight(inFlightHoldings, snapshotKey,
-                () -> computeAndCacheHoldingsPage(userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable));
+                () -> computeAndCacheHoldingsPage(userId, snapshotKey, portfolioId, cleanSymbols, effectivePageable, includeLivePrices));
         return new PageImpl<>(result.content(), effectivePageable, result.totalElements());
     }
 
     private CachedTradePage computeAndCacheHoldingsPage(
             String userId, String snapshotKey, String portfolioId, List<String> cleanSymbols,
-            Pageable effectivePageable) {
+            Pageable effectivePageable, boolean includeLivePrices) {
         long dbStartNs = System.nanoTime();
         Page<TradeDetails> page;
         if (cleanSymbols.isEmpty()) {
@@ -624,12 +649,14 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
         long dbMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - dbStartNs);
         long enrichStartNs = System.nanoTime();
-        boolean enriched = enrichWithLivePrices(page.getContent());
+        boolean enriched = includeLivePrices && enrichWithLivePrices(page.getContent());
         log.info("[tradeRead] kind=holdings rows={} dbMs={} enrichMs={} cacheable={}",
                 page.getNumberOfElements(), dbMs,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - enrichStartNs), enriched);
         CachedTradePage cachedPage = new CachedTradePage(page.getContent(), page.getTotalElements());
-        if (enriched && !page.isEmpty()) {
+        // Live prices are best-effort enrichment. Cache the page regardless so
+        // repeated reads can serve the durable holdings data immediately.
+        if (!page.isEmpty()) {
             writeSnapshot(snapshotKey, cachedPage);
         }
         return cachedPage;

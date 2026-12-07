@@ -42,10 +42,12 @@ public class TradeControllerV2 {
     public ResponseEntity<Page<TradeDetails>> getTradeDetailsByPortfolioAndSymbolsPage(
             @Parameter(description = "Portfolio ID") @PathVariable String portfolioId,
             @Parameter(description = "Symbols to filter by (optional)") @RequestParam(required = false) List<String> symbols,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices,
             Pageable pageable) {
 
         log.info("Fetching v2 paginated trade details for portfolio: {} with symbols: {}", portfolioId, symbols);
-        Page<TradeDetails> tradeDetails = tradeApiService.getTradeDetailsByPortfolioAndSymbolsPage(portfolioId, symbols, pageable);
+        Page<TradeDetails> tradeDetails = tradeApiService.getTradeDetailsByPortfolioAndSymbolsPage(
+                portfolioId, symbols, pageable, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 }

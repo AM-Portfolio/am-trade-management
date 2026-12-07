@@ -138,7 +138,8 @@ public class MarketDataApiClient {
             RestTemplateBuilder restTemplateBuilder,
             @Value("${app.jwt.secret:}")
             String jwtSecret,
-            @Value("${am.trade.market-data.quotes.cache-ttl-seconds:20}") long quoteCacheTtlSeconds) {
+            @Value("${am.trade.market-data.quotes.cache-ttl-seconds:20}") long quoteCacheTtlSeconds,
+            @Value("${am.trade.market-data.read-timeout-seconds:5}") long readTimeoutSeconds) {
         this.config = config;
         this.jwtSecret = jwtSecret != null ? jwtSecret : "";
         long quoteTtlSeconds = Math.max(1, quoteCacheTtlSeconds);
@@ -154,7 +155,7 @@ public class MarketDataApiClient {
         this.restTemplate = restTemplateBuilder
                 .rootUri(config.getBaseUrl())
                 .setConnectTimeout(java.time.Duration.ofSeconds(3))
-                .setReadTimeout(java.time.Duration.ofSeconds(30))
+                .setReadTimeout(java.time.Duration.ofSeconds(Math.max(1, readTimeoutSeconds)))
                 .defaultHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .defaultHeader("Accept", "application/json")
                 .defaultHeader("Content-Type", "application/json")

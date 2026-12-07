@@ -169,15 +169,16 @@ public class TradeManagementController {
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByDateRange(
             @Parameter(description = "Start date of the range (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
             @Parameter(description = "End date of the range (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         if (startDate.isAfter(endDate)) {
             return ResponseEntity.badRequest().build();
         }
 
         log.info("Fetching trade details from {} to {} for portfolio: {}", startDate, endDate, portfolioId);
-        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDateRange(startDate,
-                endDate, portfolioId);
+        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDateRange(
+                startDate, endDate, portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 
