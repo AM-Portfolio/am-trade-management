@@ -42,7 +42,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         var server = customizer.getServer();
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -94,7 +94,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         var server = customizer.getServer();
         String quote = """
                 {"data":{"NSE:TCS":{"lastPrice":110.0,"previousClose":100.0}}}
@@ -120,7 +120,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         var server = customizer.getServer();
         String path = "/v1/market-data/historical-data";
         List<String> symbols = IntStream.rangeClosed(1, 21).mapToObj(i -> "SYMBOL" + i).toList();
@@ -152,7 +152,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
         var server = customizer.getServer();
 
@@ -196,7 +196,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
         var server = customizer.getServer();
 
@@ -270,7 +270,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
         var server = customizer.getServer();
 
@@ -346,7 +346,7 @@ class MarketDataApiClientHistoricalTests {
         config.setBaseUrl("http://market-data.test");
         config.setOhlcEndpoint("/v1/market-data/ohlc");
         var customizer = new MockServerRestTemplateCustomizer();
-        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20);
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 5);
         ReflectionTestUtils.setField(client, "isL1CacheEnabled", true);
         var server = customizer.getServer();
 
