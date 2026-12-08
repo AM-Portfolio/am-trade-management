@@ -1,6 +1,7 @@
 package am.trade.common.models.market;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationContext;
@@ -37,6 +38,9 @@ public class MarketDataResponse {
     @JsonAlias({"quoteTimestamp", "quoteTime", "quote_time", "lastTradeTime", "last_trade_time", "updatedAt"})
     @JsonDeserialize(using = LenientInstantDeserializer.class)
     private Instant timestamp;
+    /** Runtime marker set only when served from last-known fallback cache (not persisted). */
+    @JsonIgnore
+    private boolean stale;
 
     static final class LenientInstantDeserializer extends JsonDeserializer<Instant> {
         private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
@@ -68,8 +72,12 @@ public class MarketDataResponse {
         }
     }
 
+    public MarketDataResponse(Double lastPrice, Double previousClose, Double change, Ohlc ohlc, Instant timestamp) {
+        this(lastPrice, previousClose, change, ohlc, timestamp, false);
+    }
+
     public MarketDataResponse(Double lastPrice, Double previousClose, Double change, Ohlc ohlc) {
-        this(lastPrice, previousClose, change, ohlc, null);
+        this(lastPrice, previousClose, change, ohlc, null, false);
     }
 
     @Data

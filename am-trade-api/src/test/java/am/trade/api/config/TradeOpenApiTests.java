@@ -83,7 +83,8 @@ class TradeOpenApiTests {
     void openTradeValuationsReturnsCompactMarksAndRejectsEmptyBatches() throws Exception {
         when(tradeManagementService.getOpenTradeValuations(List.of("fixture"))).thenReturn(List.of(
                 new TradeValuation("fixture", new BigDecimal("110"), new BigDecimal("200"),
-                        null, new BigDecimal("100"), null, "COST")));
+                        null, new BigDecimal("100"), null, "COST",
+                        java.time.Instant.parse("2026-12-08T05:30:00Z"), true)));
 
         mvc.perform(post("/v2/trades/valuations").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"tradeIds\":[\"fixture\"]}"))
@@ -91,7 +92,9 @@ class TradeOpenApiTests {
                 .andExpect(jsonPath("$[0].tradeId").value("fixture"))
                 .andExpect(jsonPath("$[0].currentPrice").value(110))
                 .andExpect(jsonPath("$[0].profitLoss").value(200))
-                .andExpect(jsonPath("$[0].todayProfitLoss").value(100));
+                .andExpect(jsonPath("$[0].todayProfitLoss").value(100))
+                .andExpect(jsonPath("$[0].quoteTimestamp").value("2026-12-08T05:30:00Z"))
+                .andExpect(jsonPath("$[0].priceStale").value(true));
 
         mvc.perform(post("/v2/trades/valuations").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"tradeIds\":[]}"))

@@ -328,6 +328,92 @@ class TradeManagementServiceImplTest {
         verify(marketDataApiClient).getClosesOnOrBefore(List.of("INFY"), importDay);
     }
 
+    @Test
+    void getOpenTradeValuations_isolatesEquityEnrichmentFromSchemeMfAndHistoricalFailures() {
+        String portfolioId = "mixed-portfolio";
+        LocalDate importDay = LocalDate.of(2026, 10, 1);
+
+        TradeDetails eq = openTrade("t-eq-1", portfolioId, importDay, "HDBFS");
+        TradeDetails mf = createTrade("t-mf-fail", portfolioId, importDay.atStartOfDay());
+        mf.setSymbol("INF209K01157");
+        mf.setStatus(TradeStatus.OPEN);
+        mf.getEntryInfo().setQuantity(10);
+        mf.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("INF209K01157")
+                .isin("INF209K01157")
+                .description("Aditya Birla Sun Life Large Cap Fund")
+                .build());
+
+        when(tradeDetailsService.findOpenModelsByUserIdAndTradeIds("test-user", List.of("t-eq-1", "t-mf-fail")))
+                .thenReturn(List.of(eq, mf));
+        when(marketDataApiClient.getQuotes(List.of("HDBFS")))
+                .thenReturn(Map.of("HDBFS", MarketDataResponse.builder()
+                        .lastPrice(745.5)
+                        .previousClose(740.0)
+                        .timestamp(java.time.Instant.parse("2026-12-08T05:30:00Z"))
+                        .stale(true)
+                        .build()));
+        when(marketDataApiClient.getClosesOnOrBefore(List.of("HDBFS"), importDay))
+                .thenThrow(new RuntimeException("historical service down"));
+        when(mutualFundNavClient.resolveMarks(org.mockito.ArgumentMatchers.anyMap()))
+                .thenThrow(new RuntimeException("mf catalog 504"));
+
+        List<am.trade.api.service.TradeValuation> valuations =
+                tradeManagementService.getOpenTradeValuations(List.of("t-eq-1", "t-mf-fail"));
+
+        assertEquals(1, valuations.size());
+        assertEquals("t-eq-1", valuations.get(0).tradeId());
+        assertEquals(BigDecimal.valueOf(745.5), valuations.get(0).currentPrice());
+        assertEquals(new BigDecimal("11.0"), valuations.get(0).todayProfitLoss());
+        assertEquals(java.time.Instant.parse("2026-12-08T05:30:00Z"), valuations.get(0).quoteTimestamp());
+        assertTrue(valuations.get(0).priceStale());
+    }
+
+    @Test
+    void getOpenTradeValuationsPropagatesSchemeMfNavDateAndStaleFlag() {
+        var fixedClock = java.time.Clock.fixed(
+                java.time.Instant.parse("2026-12-08T08:00:00Z"),
+                java.time.ZoneOffset.UTC);
+        tradeManagementService.setClock(fixedClock);
+
+        TradeDetails recentMf = openTrade("mf-recent", "p-1", LocalDate.of(2026, 12, 1), "INF174K01LS2");
+        recentMf.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("INF174K01LS2")
+                .isin("INF174K01LS2")
+                .description("Kotak Flexicap Direct Growth")
+                .build());
+        TradeDetails oldMf = openTrade("mf-old", "p-1", LocalDate.of(2026, 12, 1), "INF209K01165");
+        oldMf.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("INF209K01165")
+                .isin("INF209K01165")
+                .description("Aditya Birla Frontline Equity")
+                .build());
+
+        when(tradeDetailsService.findOpenModelsByUserIdAndTradeIds("test-user", List.of("mf-recent", "mf-old")))
+                .thenReturn(List.of(recentMf, oldMf));
+        when(mutualFundNavClient.resolveMarks(org.mockito.ArgumentMatchers.anyMap()))
+                .thenReturn(Map.of(
+                        "INF174K01LS2", new am.trade.api.client.MutualFundNavMark(
+                                "INF174K01LS2", "Kotak Flexicap Direct Growth", 95.5, 95.0, LocalDate.of(2026, 12, 7)),
+                        "INF209K01165", new am.trade.api.client.MutualFundNavMark(
+                                "INF209K01165", "Aditya Birla Frontline Equity", 510.0, 508.0, LocalDate.of(2026, 12, 4))));
+
+        List<am.trade.api.service.TradeValuation> valuations =
+                tradeManagementService.getOpenTradeValuations(List.of("mf-recent", "mf-old"));
+
+        assertEquals(2, valuations.size());
+        var recent = valuations.stream().filter(v -> "mf-recent".equals(v.tradeId())).findFirst().orElseThrow();
+        var old = valuations.stream().filter(v -> "mf-old".equals(v.tradeId())).findFirst().orElseThrow();
+
+        assertEquals(LocalDate.of(2026, 12, 7).atTime(15, 30).atZone(java.time.ZoneId.of("Asia/Kolkata")).toInstant(),
+                recent.quoteTimestamp());
+        assertFalse(recent.priceStale());
+
+        assertEquals(LocalDate.of(2026, 12, 4).atTime(15, 30).atZone(java.time.ZoneId.of("Asia/Kolkata")).toInstant(),
+                old.quoteTimestamp());
+        assertTrue(old.priceStale());
+    }
+
     private TradeDetails openTrade(String id, String portfolioId, LocalDate date, String symbol) {
         TradeDetails trade = createTrade(id, portfolioId, date.atStartOfDay());
         trade.setSymbol(symbol);

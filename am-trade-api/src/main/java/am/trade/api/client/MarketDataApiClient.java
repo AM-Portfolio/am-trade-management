@@ -18,7 +18,10 @@ import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.web.client.RestTemplateBuilder;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.client.RestClientException;
@@ -30,6 +33,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +43,12 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -54,12 +64,20 @@ public class MarketDataApiClient {
     private static final long SERVICE_TOKEN_TTL_MS = TimeUnit.HOURS.toMillis(1);
     private static final long SERVICE_TOKEN_REFRESH_SKEW_MS = TimeUnit.MINUTES.toMillis(1);
     private static final int HISTORICAL_SYMBOL_BATCH_SIZE = 20;
+    private static final int QUOTE_SYMBOL_BATCH_SIZE = 50;
+    private static final int QUOTE_CHUNK_CONCURRENCY = 4;
+    private static final int QUOTE_CHUNK_QUEUE_CAPACITY = 32;
+    private static final String LAST_KNOWN_QUOTE_CACHE_NAME = "marketDataLastKnownQuotes";
     private static final java.time.ZoneId MARKET_ZONE = NseMarketCalendar.MARKET_ZONE;
     private static final Duration MAX_FUTURE_QUOTE_SKEW = Duration.ofMinutes(5);
 
     private final MarketDataApiConfig config;
     private final RestTemplate restTemplate;
     private final String jwtSecret;
+    @Autowired(required = false)
+    private CacheManager cacheManager;
+    private volatile Executor quoteBatchExecutor;
+    private final Object quoteExecutorLock = new Object();
     private final ConcurrentHashMap<QuoteRequest, CompletableFuture<Map<String, MarketDataResponse>>> quoteRequests =
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<HistoricalRequest, CompletableFuture<Map<String, Double>>> historicalRequests =
@@ -90,6 +108,9 @@ public class MarketDataApiClient {
     @Value("${am.trade.market-data.quotes.max-age-seconds:120}")
     private long quoteMaxAgeSeconds = 120;
 
+    @Value("${am.trade.market-data.quotes.total-timeout-seconds:28}")
+    private long totalQuoteTimeoutSeconds = 28L;
+
     @Value("${am.trade.market-data.nse-holidays:}")
     private String nseHolidaysCsv = "";
 
@@ -98,6 +119,11 @@ public class MarketDataApiClient {
     private final long quoteTtlSeconds;
     private final com.github.benmanes.caffeine.cache.LoadingCache<String, Double> localCache;
     private final com.github.benmanes.caffeine.cache.Cache<String, CachedQuote> quoteCache;
+    private final com.github.benmanes.caffeine.cache.Cache<String, MarketDataResponse> lastKnownQuoteCache =
+            com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
+                    .expireAfterWrite(6, TimeUnit.HOURS)
+                    .maximumSize(10_000)
+                    .build();
     private final com.github.benmanes.caffeine.cache.Cache<String, Instant> missedQuoteCache;
     private final com.github.benmanes.caffeine.cache.Cache<HistoricalCloseKey, Double> historicalCloseCache =
             com.github.benmanes.caffeine.cache.Caffeine.newBuilder()
@@ -139,7 +165,7 @@ public class MarketDataApiClient {
             @Value("${app.jwt.secret:}")
             String jwtSecret,
             @Value("${am.trade.market-data.quotes.cache-ttl-seconds:20}") long quoteCacheTtlSeconds,
-            @Value("${am.trade.market-data.read-timeout-seconds:5}") long readTimeoutSeconds) {
+            @Value("${am.trade.market-data.read-timeout-seconds:25}") long readTimeoutSeconds) {
         this.config = config;
         this.jwtSecret = jwtSecret != null ? jwtSecret : "";
         long quoteTtlSeconds = Math.max(1, quoteCacheTtlSeconds);
@@ -278,29 +304,154 @@ public class MarketDataApiClient {
         if (!missing.isEmpty()) {
             List<String> stableSymbols = missing.stream().distinct().sorted().toList();
             var request = new QuoteRequest(stableSymbols, forceQuoteRefresh);
-            var shared = shareInFlight(quoteRequests, request,
-                    () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
+            Map<String, MarketDataResponse> shared;
+            try {
+                shared = shareInFlight(quoteRequests, request,
+                        () -> fetchQuotesFromApi(request.symbols(), request.refresh()));
+            } catch (MarketDataUnavailableException unavailable) {
+                Map<String, MarketDataResponse> staleFallback = loadLastKnownQuotes(stableSymbols);
+                if (staleFallback.isEmpty()) {
+                    throw unavailable;
+                }
+                log.warn("Market-data OHLC request failed ({}); returning {} last-known fallback quote(s)",
+                        unavailable.getMessage(), staleFallback.size());
+                result.putAll(staleFallback);
+                return result;
+            }
             Instant nowInstant = clock.instant();
             ZonedDateTime fetchedAtIst = nowInstant.atZone(MARKET_ZONE);
-            shared.forEach((symbol, quote) -> {
-                if (quote == null) return;
-                MarketDataResponse copy = copyQuote(quote);
-                result.put(symbol, copy);
-                if (useQuoteCache && quote.getLastPrice() != null
-                        && isQuoteFresh(copy, fetchedAtIst, holidays)) {
-                    quoteCache.put(symbol, new CachedQuote(copyQuote(copy), nowInstant));
-                }
-            });
-            if (useQuoteCache) {
-                for (String symbol : stableSymbols) {
-                    MarketDataResponse quote = shared.get(symbol);
-                    if (quote == null || quote.getLastPrice() == null) {
-                        missedQuoteCache.put(symbol, nowInstant);
+            List<String> residualMissing = new ArrayList<>();
+            for (String symbol : stableSymbols) {
+                MarketDataResponse quote = shared.get(symbol);
+                if (quote != null && quote.getLastPrice() != null && quote.getLastPrice() > 0) {
+                    MarketDataResponse copy = copyQuote(quote);
+                    copy.setStale(false);
+                    result.put(symbol, copy);
+                    writeLastKnownQuote(symbol, copy);
+                    if (useQuoteCache && isQuoteFresh(copy, fetchedAtIst, holidays)) {
+                        quoteCache.put(symbol, new CachedQuote(copyQuote(copy), nowInstant));
                     }
+                    continue;
+                }
+                MarketDataResponse fallback = readLastKnownQuote(symbol);
+                if (fallback != null) {
+                    result.put(symbol, fallback);
+                } else {
+                    if (quote != null) {
+                        result.put(symbol, copyQuote(quote));
+                    }
+                    residualMissing.add(symbol);
+                }
+            }
+            if (useQuoteCache && !residualMissing.isEmpty()) {
+                for (String symbol : residualMissing) {
+                    missedQuoteCache.put(symbol, nowInstant);
                 }
             }
         }
         return result;
+    }
+
+    void setCacheManager(CacheManager cacheManager) {
+        this.cacheManager = cacheManager;
+    }
+
+    void setQuoteBatchExecutor(Executor quoteBatchExecutor) {
+        this.quoteBatchExecutor = quoteBatchExecutor;
+    }
+
+    void setTotalQuoteTimeoutSeconds(long totalQuoteTimeoutSeconds) {
+        this.totalQuoteTimeoutSeconds = totalQuoteTimeoutSeconds;
+    }
+
+    private Executor getQuoteBatchExecutor() {
+        Executor configured = this.quoteBatchExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        synchronized (quoteExecutorLock) {
+            if (this.quoteBatchExecutor == null) {
+                this.quoteBatchExecutor = new ThreadPoolExecutor(
+                        QUOTE_CHUNK_CONCURRENCY,
+                        QUOTE_CHUNK_CONCURRENCY,
+                        60L,
+                        TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(QUOTE_CHUNK_QUEUE_CAPACITY),
+                        r -> {
+                            Thread thread = new Thread(r, "market-quote-batch");
+                            thread.setDaemon(true);
+                            return thread;
+                        },
+                        new ThreadPoolExecutor.AbortPolicy());
+            }
+            return this.quoteBatchExecutor;
+        }
+    }
+
+    private Map<String, MarketDataResponse> loadLastKnownQuotes(List<String> symbols) {
+        Map<String, MarketDataResponse> staleFallback = new HashMap<>();
+        for (String symbol : symbols) {
+            MarketDataResponse fallback = readLastKnownQuote(symbol);
+            if (fallback != null) {
+                staleFallback.put(symbol, fallback);
+            }
+        }
+        return staleFallback;
+    }
+
+    private MarketDataResponse readLastKnownQuote(String symbol) {
+        MarketDataResponse l1 = lastKnownQuoteCache.getIfPresent(symbol);
+        if (l1 != null && l1.getLastPrice() != null && l1.getLastPrice() > 0) {
+            MarketDataResponse copy = copyQuote(l1);
+            copy.setStale(true);
+            return copy;
+        }
+        CacheManager manager = this.cacheManager;
+        if (manager == null) {
+            return null;
+        }
+        try {
+            Cache l2Cache = manager.getCache(LAST_KNOWN_QUOTE_CACHE_NAME);
+            if (l2Cache == null) {
+                return null;
+            }
+            MarketDataResponse l2 = l2Cache.get(symbol, MarketDataResponse.class);
+            if (l2 != null && l2.getLastPrice() != null && l2.getLastPrice() > 0) {
+                MarketDataResponse stored = copyQuote(l2);
+                stored.setStale(false);
+                lastKnownQuoteCache.put(symbol, stored);
+                MarketDataResponse copy = copyQuote(stored);
+                copy.setStale(true);
+                return copy;
+            }
+        } catch (Exception e) {
+            log.debug("L2 last-known quote read skipped for {}: {}", symbol, e.getMessage());
+        }
+        return null;
+    }
+
+    private void writeLastKnownQuote(String symbol, MarketDataResponse quote) {
+        if (symbol == null || quote == null || quote.getLastPrice() == null || quote.getLastPrice() <= 0) {
+            return;
+        }
+        MarketDataResponse copy = copyQuote(quote);
+        if (copy.getTimestamp() == null) {
+            copy.setTimestamp(clock.instant());
+        }
+        copy.setStale(false);
+        lastKnownQuoteCache.put(symbol, copyQuote(copy));
+        CacheManager manager = this.cacheManager;
+        if (manager == null) {
+            return;
+        }
+        try {
+            Cache l2Cache = manager.getCache(LAST_KNOWN_QUOTE_CACHE_NAME);
+            if (l2Cache != null) {
+                l2Cache.put(symbol, copy);
+            }
+        } catch (Exception e) {
+            log.debug("L2 last-known quote write skipped for {}: {}", symbol, e.getMessage());
+        }
     }
 
     void setClock(Clock clock) {
@@ -371,7 +522,7 @@ public class MarketDataApiClient {
         var ohlc = quote.getOhlc();
         return new MarketDataResponse(quote.getLastPrice(), quote.getPreviousClose(), quote.getChange(),
                 ohlc == null ? null : new MarketDataResponse.Ohlc(ohlc.getOpen(), ohlc.getHigh(), ohlc.getLow(), ohlc.getClose()),
-                quote.getTimestamp());
+                quote.getTimestamp(), quote.isStale());
     }
 
     private Map<String, Double> fetchFromApi(Iterable<? extends String> missingSymbols) {
@@ -386,9 +537,139 @@ public class MarketDataApiClient {
 
     private Map<String, MarketDataResponse> fetchQuotesFromApi(
             Iterable<? extends String> missingSymbols, boolean refresh) {
+        List<String> cleanSymbols = new java.util.ArrayList<>();
+        if (missingSymbols != null) {
+            for (String s : missingSymbols) {
+                if (s != null && !s.isBlank()) {
+                    cleanSymbols.add(s.trim());
+                }
+            }
+        }
+        if (cleanSymbols.isEmpty()) {
+            return new HashMap<>();
+        }
+        if (cleanSymbols.size() <= QUOTE_SYMBOL_BATCH_SIZE) {
+            return fetchQuotesChunkFromApi(cleanSymbols, refresh);
+        }
+
+        List<List<String>> chunks = new ArrayList<>();
+        for (int start = 0; start < cleanSymbols.size(); start += QUOTE_SYMBOL_BATCH_SIZE) {
+            chunks.add(List.copyOf(cleanSymbols.subList(start,
+                    Math.min(start + QUOTE_SYMBOL_BATCH_SIZE, cleanSymbols.size()))));
+        }
+
+        String callerToken = UserContext.getToken();
+        Executor executor = getQuoteBatchExecutor();
+        ExecutorCompletionService<ChunkResult> completionService = new ExecutorCompletionService<>(executor);
+        List<Future<ChunkResult>> pendingFutures = new ArrayList<>(chunks.size());
+        Map<String, MarketDataResponse> combined = new HashMap<>();
+        boolean anyChunkSucceeded = false;
+        MarketDataUnavailableException lastError = null;
+
+        for (int i = 0; i < chunks.size(); i++) {
+            final int chunkIndex = i;
+            final List<String> chunk = chunks.get(i);
+            try {
+                pendingFutures.add(completionService.submit(() -> {
+                    String previousToken = UserContext.getToken();
+                    if (callerToken != null && !callerToken.isBlank()) {
+                        UserContext.setToken(callerToken);
+                    }
+                    try {
+                        return ChunkResult.success(fetchQuotesChunkFromApi(chunk, refresh));
+                    } catch (MarketDataUnavailableException e) {
+                        log.warn("OHLC quote batch failed for {} symbols (chunk {}); keeping partial batch results",
+                                chunk.size(), chunkIndex);
+                        return ChunkResult.failure(e);
+                    } finally {
+                        if (previousToken != null && !previousToken.isBlank()) {
+                            UserContext.setToken(previousToken);
+                        } else {
+                            UserContext.clear();
+                        }
+                    }
+                }));
+            } catch (RejectedExecutionException rejected) {
+                log.warn("OHLC quote worker queue saturated at chunk {}; shedding load cleanly", chunkIndex);
+                lastError = new am.trade.exceptions.MarketDataUnavailableException(
+                        "Quote worker queue saturated", rejected);
+            }
+        }
+
+        long budgetNanos = TimeUnit.SECONDS.toNanos(Math.max(1L, totalQuoteTimeoutSeconds));
+        long deadlineNanos = System.nanoTime() + budgetNanos;
+        int remainingToDrain = pendingFutures.size();
+        while (remainingToDrain > 0) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0) {
+                lastError = new am.trade.exceptions.MarketDataUnavailableException(
+                        "Timed out waiting for OHLC quote batches");
+                break;
+            }
+            Future<ChunkResult> completed;
+            try {
+                completed = completionService.poll(remainingMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                lastError = new am.trade.exceptions.MarketDataUnavailableException(
+                        "Interrupted waiting for OHLC quote batches", interrupted);
+                break;
+            }
+            if (completed == null) {
+                lastError = new am.trade.exceptions.MarketDataUnavailableException(
+                        "Timed out waiting for OHLC quote batches");
+                break;
+            }
+            remainingToDrain--;
+            pendingFutures.remove(completed);
+            try {
+                ChunkResult chunkResult = completed.get();
+                if (chunkResult.error() == null) {
+                    anyChunkSucceeded = true;
+                    combined.putAll(chunkResult.quotes());
+                } else {
+                    lastError = chunkResult.error();
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                lastError = new am.trade.exceptions.MarketDataUnavailableException(
+                        "Interrupted waiting for OHLC quote batches", interrupted);
+                break;
+            } catch (java.util.concurrent.ExecutionException exec) {
+                lastError = exec.getCause() instanceof MarketDataUnavailableException mde
+                        ? mde
+                        : new am.trade.exceptions.MarketDataUnavailableException(
+                                "Quote batch execution failed", exec.getCause());
+            }
+        }
+
+        if (!pendingFutures.isEmpty()) {
+            log.warn("OHLC quote fetch hit total {}s budget with {} incomplete chunk(s); cancelling slow chunks",
+                    totalQuoteTimeoutSeconds, pendingFutures.size());
+            for (Future<ChunkResult> incomplete : pendingFutures) {
+                incomplete.cancel(true);
+            }
+        }
+        if (!anyChunkSucceeded && lastError != null) {
+            throw lastError;
+        }
+        return combined;
+    }
+
+    private record ChunkResult(Map<String, MarketDataResponse> quotes, MarketDataUnavailableException error) {
+        static ChunkResult success(Map<String, MarketDataResponse> quotes) {
+            return new ChunkResult(quotes != null ? quotes : Map.of(), null);
+        }
+
+        static ChunkResult failure(MarketDataUnavailableException error) {
+            return new ChunkResult(Map.of(), error);
+        }
+    }
+
+    private Map<String, MarketDataResponse> fetchQuotesChunkFromApi(
+            List<String> chunkSymbols, boolean refresh) {
         Map<String, MarketDataResponse> quotes = new HashMap<>();
-        String symbolsParam = String.join(",", missingSymbols);
-        
+        String symbolsParam = String.join(",", chunkSymbols);
         if (symbolsParam.isEmpty()) {
             return quotes;
         }

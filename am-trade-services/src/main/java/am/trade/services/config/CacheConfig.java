@@ -58,6 +58,9 @@ public class CacheConfig {
         @Value("${cache.trade-read-snapshot-version.expiry-minutes:60}")
         private long tradeReadSnapshotVersionExpiryMinutes;
 
+        @Value("${cache.market-data-last-known.expiry-hours:72}")
+        private long marketDataLastKnownExpiryHours = 72L;
+
         @Value("${spring.data.redis.host:localhost}")
         private String redisHost;
 
@@ -69,6 +72,9 @@ public class CacheConfig {
 
         @Value("${spring.data.redis.password:}")
         private String redisPassword;
+
+        @Value("${spring.data.redis.key-prefix:${REDIS_KEY_PREFIX:}}")
+        private String redisKeyPrefix;
 
         /**
          * Custom Lettuce connection factory with MicrometerTracing injected.
@@ -103,6 +109,7 @@ public class CacheConfig {
         @Bean
         public CacheManager cacheManager(RedisConnectionFactory redisConnectionFactory, ObjectMapper objectMapper) {
                 ObjectMapper cacheObjectMapper = objectMapper.copy();
+                cacheObjectMapper.findAndRegisterModules();
 
                 PolymorphicTypeValidator ptv = BasicPolymorphicTypeValidator.builder()
                                 .allowIfSubType(Object.class)
@@ -118,6 +125,10 @@ public class CacheConfig {
                                 .serializeValuesWith(
                                                 RedisSerializationContext.SerializationPair.fromSerializer(serializer))
                                 .entryTtl(Duration.ofMinutes(10));
+                String normalizedPrefix = normalizeKeyPrefix(redisKeyPrefix);
+                if (!normalizedPrefix.isEmpty()) {
+                        defaultConfig = defaultConfig.prefixCacheNameWith(normalizedPrefix);
+                }
 
                 Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
 
@@ -132,10 +143,23 @@ public class CacheConfig {
                                 Duration.ofMinutes(Math.max(1, tradeReadStaleSnapshotExpiryMinutes))));
                 cacheConfigurations.put("tradeReadSnapshotVersion", defaultConfig.entryTtl(
                                 Duration.ofMinutes(Math.max(1, tradeReadSnapshotVersionExpiryMinutes))));
+                cacheConfigurations.put("marketDataLastKnownQuotes", defaultConfig.entryTtl(
+                                Duration.ofHours(Math.max(1, marketDataLastKnownExpiryHours))));
 
                 return RedisCacheManager.builder(redisConnectionFactory)
                                 .cacheDefaults(defaultConfig)
                                 .withInitialCacheConfigurations(cacheConfigurations)
                                 .build();
+        }
+
+        static String normalizeKeyPrefix(String rawPrefix) {
+                if (rawPrefix == null) {
+                        return "";
+                }
+                String trimmed = rawPrefix.trim();
+                if (trimmed.isEmpty()) {
+                        return "";
+                }
+                return trimmed.endsWith(":") ? trimmed : trimmed + ":";
         }
 }

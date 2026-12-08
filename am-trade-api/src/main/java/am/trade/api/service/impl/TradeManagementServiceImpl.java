@@ -40,6 +40,7 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.Month;
@@ -197,7 +198,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
     }
 
     private record EquityPrice(TradeDetails trade, String symbol, BigDecimal currentPrice,
-                               Double previousClose, LocalDate importDate, boolean absurdEntry) {}
+                               Double previousClose, LocalDate importDate, boolean absurdEntry,
+                               Instant quoteTimestamp, boolean priceStale) {}
+
+    private record QuoteFreshness(Instant quoteTimestamp, boolean priceStale) {}
 
     private static BigDecimal resolveEntryUnitCost(TradeDetails trade, BigDecimal quantity) {
         var entry = trade.getEntryInfo();
@@ -766,19 +770,36 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         String userId = com.am.security.context.UserContext.getUserIdOrThrow();
         List<TradeDetails> trades = tradeDetailsService.findOpenModelsByUserIdAndTradeIds(
                 userId, tradeIds.stream().distinct().toList());
-        enrichWithLivePrices(trades, false, false);
+        Map<String, QuoteFreshness> freshnessByTradeId = new ConcurrentHashMap<>();
+        enrichWithLivePrices(trades, false, false, freshnessByTradeId);
         return trades.stream()
                 .filter(trade -> trade.getMetrics() != null && trade.getCurrentPrice() != null
                         && trade.getCurrentPrice().signum() > 0)
                 .map(trade -> {
                     var metrics = trade.getMetrics();
-                    return new TradeValuation(trade.getTradeId(), trade.getCurrentPrice(),
-                            metrics.getProfitLoss(), metrics.getProfitLossPercentage(), metrics.getTodayProfitLoss(),
-                            metrics.getTodayProfitLossPercentage(), metrics.getUnrealizedBasis());
+                    QuoteFreshness freshness = freshnessByTradeId.get(trade.getTradeId());
+                    return new TradeValuation(
+                            trade.getTradeId(),
+                            trade.getCurrentPrice(),
+                            metrics.getProfitLoss(),
+                            metrics.getProfitLossPercentage(),
+                            metrics.getTodayProfitLoss(),
+                            metrics.getTodayProfitLossPercentage(),
+                            metrics.getUnrealizedBasis(),
+                            freshness != null ? freshness.quoteTimestamp() : null,
+                            freshness != null && freshness.priceStale());
                 }).toList();
     }
 
     private boolean enrichWithLivePrices(List<TradeDetails> trades, boolean completePortfolio, boolean persistRepairs) {
+        return enrichWithLivePrices(trades, completePortfolio, persistRepairs, null);
+    }
+
+    private boolean enrichWithLivePrices(
+            List<TradeDetails> trades,
+            boolean completePortfolio,
+            boolean persistRepairs,
+            Map<String, QuoteFreshness> freshnessOut) {
         if (trades == null || trades.isEmpty()) {
             return true;
         }
@@ -850,7 +871,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
         if (symbols.isEmpty()) {
             long mfStartNs = System.nanoTime();
-            List<TradeDetails> mfEnriched = applySchemeMfCatalog(mfCandidates, persistRepairs);
+            List<TradeDetails> mfEnriched = applySchemeMfCatalog(mfCandidates, persistRepairs, freshnessOut);
             mfMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs);
             if (completePortfolio && !mfEnriched.isEmpty()) {
                 refreshPortfolioTotalValues(openTrades);
@@ -873,7 +894,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                     com.am.security.context.UserContext.setToken(authToken);
                 }
                 try {
-                    return applySchemeMfCatalog(mfCandidates, persistRepairs);
+                    return applySchemeMfCatalog(mfCandidates, persistRepairs, freshnessOut);
                 } finally {
                     mfElapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - mfStartNs));
                     if (authToken != null && !authToken.isBlank()) {
@@ -883,12 +904,29 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }, getHistoricalCloseExecutor());
         }
 
+        Map<String, MarketDataResponse> quotes = null;
         try {
             long quotesStartNs = System.nanoTime();
-            Map<String, MarketDataResponse> quotes = marketDataApiClient.getQuotes(symbols);
+            quotes = marketDataApiClient.getQuotes(symbols);
             quotesMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - quotesStartNs);
-            List<TradeDetails> mfEnriched = mfFuture != null ? mfFuture.join() : List.of();
+        } catch (Exception e) {
+            log.warn("Failed to fetch equity quotes for {} symbols; continuing with other asset classes: {}",
+                    symbols.size(), e.getMessage());
+        }
+
+        List<TradeDetails> mfEnriched = List.of();
+        boolean mfFailed = false;
+        if (mfFuture != null) {
+            try {
+                mfEnriched = mfFuture.join();
+            } catch (Exception e) {
+                mfFailed = true;
+                log.warn("Failed to enrich scheme MF trades; continuing with equity valuations: {}", e.getMessage());
+            }
             mfMs = mfElapsedMs.get();
+        }
+
+        try {
             log.info("[enrichWithLivePrices] Live quotes received from API for {} symbols",
                     quotes != null ? quotes.size() : 0);
 
@@ -904,9 +942,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
             List<TradeDetails> healZeroCost = new ArrayList<>();
             LocalDate previousDate = resolvePreviousTradingDate(LocalDate.now(clock.withZone(MARKET_ZONE)));
+            final Map<String, MarketDataResponse> resolvedQuotes = quotes;
             List<EquityPrice> equityPrices = openTrades.stream()
                     .filter(trade -> !mfCandidateSet.contains(trade))
-                    .map(trade -> resolveEquityPrice(trade, quotes))
+                    .map(trade -> resolveEquityPrice(trade, resolvedQuotes))
                     .filter(java.util.Objects::nonNull)
                     .toList();
             long histStartNs = System.nanoTime();
@@ -916,6 +955,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 TradeDetails trade = pricing.trade();
                 String cleanSymbol = pricing.symbol();
                 trade.setCurrentPrice(pricing.currentPrice());
+                if (freshnessOut != null && trade.getTradeId() != null) {
+                    freshnessOut.put(trade.getTradeId(),
+                            new QuoteFreshness(pricing.quoteTimestamp(), pricing.priceStale()));
+                }
 
                 if (trade.getTradePositionType() == null) {
                     trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
@@ -1047,13 +1090,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             log.info("[enrichWithLivePrices] trades={} open={} mf={} eqSymbols={} resolveMs={} mfMs={} quotesMs={} histMs={} totalMs={}",
                     trades.size(), openTrades.size(), mfEnriched.size(), symbols.size(), resolveMs, mfMs, quotesMs, histMs,
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
-            return resolutionSucceeded && equityPrices.size() == openTrades.size() - mfEnriched.size()
+            return resolutionSucceeded && !mfFailed
+                    && equityPrices.size() == openTrades.size() - mfCandidateSet.size()
                     && mfEnriched.stream().allMatch(t ->
                             t.getCurrentPrice() != null && t.getCurrentPrice().signum() > 0);
         } catch (Exception e) {
-            if (mfFuture != null && !mfFuture.isDone()) {
-                mfFuture.cancel(false);
-            }
             log.error("Error enriching trades with live prices", e);
             return false;
         }
@@ -1087,7 +1128,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
      *
      * @return trades that received catalog handling (skip equity quotes for these)
      */
-    private List<TradeDetails> applySchemeMfCatalog(List<TradeDetails> mfTrades, boolean persistRepairs) {
+    private List<TradeDetails> applySchemeMfCatalog(
+            List<TradeDetails> mfTrades,
+            boolean persistRepairs,
+            Map<String, QuoteFreshness> freshnessOut) {
         if (mfTrades == null || mfTrades.isEmpty()) {
             return List.of();
         }
@@ -1174,6 +1218,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             trade.setCurrentPrice(BigDecimal.valueOf(mark.nav()));
+            if (freshnessOut != null && trade.getTradeId() != null) {
+                freshnessOut.put(
+                        trade.getTradeId(),
+                        new QuoteFreshness(toMfNavTimestamp(mark.navDate()), isMfNavStale(mark.navDate())));
+            }
             if (trade.getTradePositionType() == null) {
                 trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
             }
@@ -1278,7 +1327,31 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 && (entryPrice == null || entryPrice.signum() <= 0 || absurdEntry)) {
             importDate = entry.getTimestamp().toLocalDate();
         }
-        return new EquityPrice(trade, symbol, currentPrice, quote.resolvePreviousClose(), importDate, absurdEntry);
+        return new EquityPrice(
+                trade,
+                symbol,
+                currentPrice,
+                quote.resolvePreviousClose(),
+                importDate,
+                absurdEntry,
+                quote.getTimestamp() != null ? quote.getTimestamp() : (!quote.isStale() ? clock.instant() : null),
+                quote.isStale());
+    }
+
+    private Instant toMfNavTimestamp(LocalDate navDate) {
+        return navDate == null
+                ? null
+                : navDate.atTime(NseMarketCalendar.SESSION_CLOSE).atZone(MARKET_ZONE).toInstant();
+    }
+
+    private boolean isMfNavStale(LocalDate navDate) {
+        if (navDate == null) {
+            return true;
+        }
+        Set<LocalDate> holidays = NseMarketCalendar.parseHolidays(nseHolidaysCsv);
+        LocalDate todayIst = LocalDate.now(clock.withZone(MARKET_ZONE));
+        LocalDate minExpected = NseMarketCalendar.previousTradingDay(todayIst, holidays);
+        return navDate.isBefore(minExpected);
     }
 
     private Map<LocalDate, Map<String, Double>> fetchHistoricalCloses(List<EquityPrice> prices, LocalDate previousDate) {
@@ -1300,8 +1373,16 @@ public class TradeManagementServiceImpl implements TradeManagementService {
         }
         if (symbolsByDate.size() == 1) {
             Map<LocalDate, Map<String, Double>> closes = new HashMap<>();
-            symbolsByDate.forEach((date, symbols) ->
-                    closes.put(date, marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date)));
+            symbolsByDate.forEach((date, symbols) -> {
+                try {
+                    Map<String, Double> bySymbol = marketDataApiClient.getClosesOnOrBefore(List.copyOf(symbols), date);
+                    if (bySymbol != null) {
+                        closes.put(date, bySymbol);
+                    }
+                } catch (Exception e) {
+                    log.warn("Historical close lookup failed for {}: {}", date, e.getMessage());
+                }
+            });
             return closes;
         }
         // Preserve caller JWT on worker threads so MarketDataApiClient forwards user auth.
@@ -1317,6 +1398,8 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 if (bySymbol != null) {
                     closes.put(date, bySymbol);
                 }
+            } catch (Exception e) {
+                log.warn("Historical close lookup failed for {}: {}", date, e.getMessage());
             } finally {
                 if (authToken != null && !authToken.isBlank()) {
                     com.am.security.context.UserContext.clear();

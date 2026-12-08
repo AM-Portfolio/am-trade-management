@@ -405,5 +405,242 @@ class MarketDataApiClientHistoricalTests {
                 client.getClosesOnOrBefore(new ArrayList<>(List.of(" nse:reliance ", "RELIANCE")), past));
         assertEquals(2800.0, client.getCloseOnOrBefore("reliance", past));
         server.verify();
+        server.reset();
+
+        // Chunks large >50-symbol quote batches and falls back to last-known quote when transport fails:
+        client.setQuoteBatchExecutor(Runnable::run);
+        var l2CacheManager = new org.springframework.cache.concurrent.ConcurrentMapCacheManager("marketDataLastKnownQuotes");
+        client.setCacheManager(l2CacheManager);
+        List<String> largeBatch = IntStream.rangeClosed(1, 55).mapToObj(i -> "SYM" + String.format("%02d", i)).toList();
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"data\":{\"SYM01\":{\"lastPrice\":120.0,\"previousClose\":110.0}}}",
+                        MediaType.APPLICATION_JSON));
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withServerError());
+
+        var partialQuotes = client.getQuotes(largeBatch);
+        assertEquals(1, partialQuotes.size());
+        assertEquals(120.0, partialQuotes.get("SYM01").getLastPrice());
+        assertTrue(!partialQuotes.get("SYM01").isStale());
+        server.verify();
+        server.reset();
+
+        // Transient /ohlc error OR empty 200 falls back to L2 CacheManager even after L1 eviction/restart, marking quotes stale:
+        ReflectionTestUtils.setField(client, "isL1CacheEnabled", false);
+        @SuppressWarnings("unchecked")
+        var l1LastKnown = (com.github.benmanes.caffeine.cache.Cache<String, am.trade.common.models.market.MarketDataResponse>)
+                ReflectionTestUtils.getField(client, "lastKnownQuoteCache");
+        l1LastKnown.invalidateAll();
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andRespond(withServerError());
+        var fallbackQuotes = client.getQuotes(List.of("SYM01"));
+        assertEquals(120.0, fallbackQuotes.get("SYM01").getLastPrice());
+        assertTrue(fallbackQuotes.get("SYM01").isStale());
+        assertTrue(fallbackQuotes.get("SYM01").getTimestamp() != null);
+        server.verify();
+        server.reset();
+
+        l1LastKnown.invalidateAll();
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andRespond(withSuccess("{\"data\":{}}", MediaType.APPLICATION_JSON));
+        var emptyResponseFallback = client.getQuotes(List.of("SYM01"));
+        assertEquals(120.0, emptyResponseFallback.get("SYM01").getLastPrice());
+        assertTrue(emptyResponseFallback.get("SYM01").isStale());
+        server.verify();
+    }
+
+    @Test
+    void multiChunkQuotesSendJsonContentTypePartitionAllSymbolsAndBoundTotalTimeout() {
+        var active = new java.util.concurrent.atomic.AtomicInteger();
+        var maxConcurrent = new java.util.concurrent.atomic.AtomicInteger();
+        var sawThreeChunks = new CountDownLatch(3);
+        var chunkSymbolsSeen = java.util.Collections.synchronizedList(new ArrayList<List<String>>());
+        var objectMapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+        org.springframework.http.client.ClientHttpRequestFactory capturingFactory = (uri, httpMethod) ->
+                new org.springframework.http.client.AbstractClientHttpRequest() {
+                    private final java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+
+                    @Override
+                    public HttpMethod getMethod() {
+                        return httpMethod;
+                    }
+
+                    @Override
+                    public java.net.URI getURI() {
+                        return uri;
+                    }
+
+                    @Override
+                    protected java.io.OutputStream getBodyInternal(org.springframework.http.HttpHeaders headers) {
+                        return body;
+                    }
+
+                    @Override
+                    protected org.springframework.http.client.ClientHttpResponse executeInternal(
+                            org.springframework.http.HttpHeaders headers) throws java.io.IOException {
+                        assertTrue(headers.getContentType() != null
+                                && MediaType.APPLICATION_JSON.isCompatibleWith(headers.getContentType()));
+                        var requestTree = objectMapper.readTree(body.toByteArray());
+                        String symbolsCsv = requestTree.get("symbols").asText("");
+                        List<String> chunkSymbols = symbolsCsv.isEmpty()
+                                ? List.of()
+                                : List.of(symbolsCsv.split(","));
+                        chunkSymbolsSeen.add(chunkSymbols);
+
+                        int current = active.incrementAndGet();
+                        maxConcurrent.accumulateAndGet(current, Math::max);
+                        sawThreeChunks.countDown();
+                        try {
+                            sawThreeChunks.await(2, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            active.decrementAndGet();
+                        }
+
+                        var dataNode = objectMapper.createObjectNode();
+                        for (String sym : chunkSymbols) {
+                            int id = Integer.parseInt(sym.substring(1));
+                            var entry = objectMapper.createObjectNode();
+                            entry.put("lastPrice", 100.0 + id);
+                            dataNode.set(sym, entry);
+                        }
+                        var wrapper = objectMapper.createObjectNode();
+                        wrapper.set("data", dataNode);
+                        var mockResponse = new org.springframework.mock.http.client.MockClientHttpResponse(
+                                objectMapper.writeValueAsBytes(wrapper), org.springframework.http.HttpStatus.OK);
+                        mockResponse.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                        return mockResponse;
+                    }
+                };
+
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var client = new MarketDataApiClient(
+                config, new RestTemplateBuilder().customizers(rt -> rt.setRequestFactory(capturingFactory)), "", 20, 25);
+
+        List<String> expectedSymbols = IntStream.rangeClosed(1, 101)
+                .mapToObj(i -> "A" + String.format("%03d", i))
+                .toList();
+        var quotes = client.getQuotes(expectedSymbols);
+
+        assertEquals(3, chunkSymbolsSeen.size());
+        var sizes = chunkSymbolsSeen.stream().map(List::size).sorted().toList();
+        assertEquals(List.of(1, 50, 50), sizes);
+        var sentUnion = chunkSymbolsSeen.stream().flatMap(List::stream).collect(java.util.stream.Collectors.toSet());
+        assertEquals(new java.util.HashSet<>(expectedSymbols), sentUnion);
+
+        assertEquals(101, quotes.size());
+        assertEquals(101.0, quotes.get("A001").getLastPrice());
+        assertEquals(151.0, quotes.get("A051").getLastPrice());
+        assertEquals(201.0, quotes.get("A101").getLastPrice());
+        assertEquals(3, maxConcurrent.get());
+    }
+
+    @Test
+    void multiChunkQuotesHarvestFastLaterChunksWhenFirstChunkStallsAndInterruptsSlowWorker() throws Exception {
+        var objectMapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var slowStarted = new CountDownLatch(1);
+        var slowInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var slowFinished = new CountDownLatch(1);
+
+        org.springframework.http.client.ClientHttpRequestFactory timeoutFactory = (uri, httpMethod) ->
+                new org.springframework.http.client.AbstractClientHttpRequest() {
+                    private final java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+
+                    @Override
+                    public HttpMethod getMethod() {
+                        return httpMethod;
+                    }
+
+                    @Override
+                    public java.net.URI getURI() {
+                        return uri;
+                    }
+
+                    @Override
+                    protected java.io.OutputStream getBodyInternal(org.springframework.http.HttpHeaders headers) {
+                        return body;
+                    }
+
+                    @Override
+                    protected org.springframework.http.client.ClientHttpResponse executeInternal(
+                            org.springframework.http.HttpHeaders headers) throws java.io.IOException {
+                        String symbolsCsv = objectMapper.readTree(body.toByteArray()).get("symbols").asText("");
+                        List<String> chunkSymbols = List.of(symbolsCsv.split(","));
+                        if (symbolsCsv.contains("B001")) {
+                            slowStarted.countDown();
+                            try {
+                                Thread.sleep(5000);
+                            } catch (InterruptedException e) {
+                                slowInterrupted.set(true);
+                                Thread.currentThread().interrupt();
+                            } finally {
+                                slowFinished.countDown();
+                            }
+                            throw new org.springframework.web.client.ResourceAccessException("interrupted slow chunk 0");
+                        }
+                        var dataNode = objectMapper.createObjectNode();
+                        for (String sym : chunkSymbols) {
+                            int id = Integer.parseInt(sym.substring(1));
+                            var entry = objectMapper.createObjectNode();
+                            entry.put("lastPrice", 300.0 + id);
+                            dataNode.set(sym, entry);
+                        }
+                        var wrapper = objectMapper.createObjectNode();
+                        wrapper.set("data", dataNode);
+                        var mockResponse = new org.springframework.mock.http.client.MockClientHttpResponse(
+                                objectMapper.writeValueAsBytes(wrapper), org.springframework.http.HttpStatus.OK);
+                        mockResponse.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                        return mockResponse;
+                    }
+                };
+
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var client = new MarketDataApiClient(
+                config, new RestTemplateBuilder().customizers(rt -> rt.setRequestFactory(timeoutFactory)), "", 20, 25);
+        client.setTotalQuoteTimeoutSeconds(1);
+
+        // 101 symbols -> 3 chunks (B001..B050 slow chunk 0, B051..B100 fast chunk 1, B101 fast chunk 2)
+        List<String> symbols = IntStream.rangeClosed(1, 101)
+                .mapToObj(i -> "B" + String.format("%03d", i))
+                .toList();
+        long startMs = System.currentTimeMillis();
+        var quotes = client.getQuotes(symbols);
+        long elapsedMs = System.currentTimeMillis() - startMs;
+
+        assertTrue(elapsedMs < 2500, "Total quote deadline should cap slow chunk 0; took " + elapsedMs);
+        assertTrue(slowStarted.await(1, TimeUnit.SECONDS));
+        assertTrue(slowFinished.await(2, TimeUnit.SECONDS), "Slow chunk 0 worker should exit promptly on cancel(true)");
+        assertTrue(slowInterrupted.get(), "cancel(true) on ExecutorCompletionService Future must interrupt slow worker");
+
+        // Fast chunks 1 and 2 must be harvested despite chunk 0 being first in submission order and stalling:
+        assertEquals(51, quotes.size());
+        assertEquals(351.0, quotes.get("B051").getLastPrice());
+        assertTrue(!quotes.get("B051").isStale());
+        assertEquals(401.0, quotes.get("B101").getLastPrice());
+        assertTrue(!quotes.get("B101").isStale());
+    }
+
+    @Test
+    void boundedQuoteQueueShedsLoadCleanlyWhenSaturated() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(), "", 20, 25);
+        client.setQuoteBatchExecutor(command -> {
+            throw new java.util.concurrent.RejectedExecutionException("queue full");
+        });
+
+        List<String> symbols = IntStream.rangeClosed(1, 60)
+                .mapToObj(i -> "Q" + String.format("%03d", i))
+                .toList();
+        assertThrows(MarketDataUnavailableException.class, () -> client.getQuotes(symbols));
     }
 }
