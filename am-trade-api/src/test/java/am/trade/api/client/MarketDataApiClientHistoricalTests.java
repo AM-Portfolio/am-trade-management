@@ -409,6 +409,7 @@ class MarketDataApiClientHistoricalTests {
 
         // Chunks large >50-symbol quote batches and falls back to last-known quote when transport fails:
         client.setQuoteBatchExecutor(Runnable::run);
+        client.setLastKnownWriteExecutor(Runnable::run);
         var l2CacheManager = new org.springframework.cache.concurrent.ConcurrentMapCacheManager("marketDataLastKnownQuotes");
         client.setCacheManager(l2CacheManager);
         List<String> largeBatch = IntStream.rangeClosed(1, 55).mapToObj(i -> "SYM" + String.format("%02d", i)).toList();
@@ -642,5 +643,61 @@ class MarketDataApiClientHistoricalTests {
                 .mapToObj(i -> "Q" + String.format("%03d", i))
                 .toList();
         assertThrows(MarketDataUnavailableException.class, () -> client.getQuotes(symbols));
+    }
+
+    @Test
+    void parsesDescendingDataPointsWithTimeFieldAndSelectsLatestOnOrBeforeAsOf() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 25);
+        var server = customizer.getServer();
+
+        server.expect(requestTo("/v1/market-data/historical-data"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("""
+                        {"data":{"TCS":{"tradingSymbol":"TCS","interval":"1D","dataPoints":[
+                            {"time":"2026-12-08T00:00:00","open":2665.0,"high":2702.8,"low":2609.0,"close":2667.1,"volume":3949184},
+                            {"time":"2026-12-07T00:00:00","open":2563.0,"high":2665.0,"low":2555.5,"close":2664.6,"volume":6417949},
+                            {"time":"2026-11-30T00:00:00","open":2581.9,"high":2627.5,"low":2539.4,"close":2600.2,"volume":5330860}
+                        ],"dataPointCount":3}}}
+                        """, MediaType.APPLICATION_JSON));
+
+        Map<String, Double> closes = client.getClosesOnOrBefore(List.of("TCS"), LocalDate.of(2026, 12, 7));
+        assertEquals(Map.of("TCS", 2664.6), closes);
+        server.verify();
+    }
+
+    @Test
+    void writesLastKnownQuotesToL2AsynchronouslyWithoutBlockingGetQuotes() {
+        var config = new MarketDataApiConfig();
+        config.setBaseUrl("http://market-data.test");
+        config.setOhlcEndpoint("/v1/market-data/ohlc");
+        var customizer = new MockServerRestTemplateCustomizer();
+        var client = new MarketDataApiClient(config, new RestTemplateBuilder(customizer), "", 20, 25);
+        var server = customizer.getServer();
+
+        var l2CacheManager = new org.springframework.cache.concurrent.ConcurrentMapCacheManager("marketDataLastKnownQuotes");
+        client.setCacheManager(l2CacheManager);
+        List<Runnable> deferredWrites = new ArrayList<>();
+        client.setLastKnownWriteExecutor(deferredWrites::add);
+
+        server.expect(requestTo("/v1/market-data/ohlc"))
+                .andRespond(withSuccess("{\"data\":{\"INFY\":{\"lastPrice\":1228.9,\"previousClose\":1221.9}}}",
+                        MediaType.APPLICATION_JSON));
+
+        var quotes = client.getQuotes(List.of("INFY"));
+        assertEquals(1228.9, quotes.get("INFY").getLastPrice());
+        // L2 Redis cache write is queued asynchronously, not executed on the request thread:
+        assertEquals(1, deferredWrites.size());
+        assertEquals(null, l2CacheManager.getCache("marketDataLastKnownQuotes").get("INFY"));
+
+        deferredWrites.get(0).run();
+        var cached = l2CacheManager.getCache("marketDataLastKnownQuotes")
+                .get("INFY", am.trade.common.models.market.MarketDataResponse.class);
+        assertTrue(cached != null);
+        assertEquals(1228.9, cached.getLastPrice());
+        server.verify();
     }
 }

@@ -217,4 +217,32 @@ class PortfolioSyncInstrumentResolverImplTest {
         verify(marketDataApiClient, never()).resolveTickersByIsins(anyList());
         verify(marketDataApiClient, never()).resolveTickersByQueries(anyList(), anyList());
     }
+
+    @Test
+    void resolveForSync_listedEtfWithInfIsin_resolvesTickerViaMarketData() {
+        String etfIsin = "INF204KB17I5";
+        TradeDetails etfTrade = TradeDetails.builder()
+                .tradeId("t-etf")
+                .symbol(etfIsin)
+                .instrumentInfo(InstrumentInfo.builder()
+                        .symbol(etfIsin)
+                        .isin(etfIsin)
+                        .description("NIPPON INDIA ETF GOLD BEES")
+                        .build())
+                .build();
+
+        when(validationUtils.isValidIsin(etfIsin)).thenReturn(true);
+        when(validationUtils.isValidIsin("GOLDBEES")).thenReturn(false);
+        when(marketDataApiClient.resolveTickersByIsins(List.of(etfIsin)))
+                .thenReturn(Map.of(etfIsin, Map.of(
+                        "symbol", "GOLDBEES",
+                        "description", "NIPPON INDIA ETF GOLD BEES")));
+
+        resolver.resolveForSync(etfTrade);
+
+        assertEquals("GOLDBEES", etfTrade.getSymbol());
+        assertEquals("GOLDBEES", etfTrade.getInstrumentInfo().getSymbol());
+        assertEquals(etfIsin, etfTrade.getInstrumentInfo().getIsin());
+        verify(marketDataApiClient).resolveTickersByIsins(List.of(etfIsin));
+    }
 }

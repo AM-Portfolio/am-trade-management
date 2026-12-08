@@ -67,6 +67,8 @@ public class MarketDataApiClient {
     private static final int QUOTE_SYMBOL_BATCH_SIZE = 50;
     private static final int QUOTE_CHUNK_CONCURRENCY = 4;
     private static final int QUOTE_CHUNK_QUEUE_CAPACITY = 32;
+    private static final int L2_WRITE_CONCURRENCY = 2;
+    private static final int L2_WRITE_QUEUE_CAPACITY = 64;
     private static final String LAST_KNOWN_QUOTE_CACHE_NAME = "marketDataLastKnownQuotes";
     private static final java.time.ZoneId MARKET_ZONE = NseMarketCalendar.MARKET_ZONE;
     private static final Duration MAX_FUTURE_QUOTE_SKEW = Duration.ofMinutes(5);
@@ -77,7 +79,9 @@ public class MarketDataApiClient {
     @Autowired(required = false)
     private CacheManager cacheManager;
     private volatile Executor quoteBatchExecutor;
+    private volatile Executor lastKnownWriteExecutor;
     private final Object quoteExecutorLock = new Object();
+    private final Object lastKnownWriteExecutorLock = new Object();
     private final ConcurrentHashMap<QuoteRequest, CompletableFuture<Map<String, MarketDataResponse>>> quoteRequests =
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<HistoricalRequest, CompletableFuture<Map<String, Double>>> historicalRequests =
@@ -320,6 +324,7 @@ public class MarketDataApiClient {
             }
             Instant nowInstant = clock.instant();
             ZonedDateTime fetchedAtIst = nowInstant.atZone(MARKET_ZONE);
+            Map<String, MarketDataResponse> l2Writes = new java.util.LinkedHashMap<>();
             List<String> residualMissing = new ArrayList<>();
             for (String symbol : stableSymbols) {
                 MarketDataResponse quote = shared.get(symbol);
@@ -327,7 +332,10 @@ public class MarketDataApiClient {
                     MarketDataResponse copy = copyQuote(quote);
                     copy.setStale(false);
                     result.put(symbol, copy);
-                    writeLastKnownQuote(symbol, copy);
+                    MarketDataResponse l2Snapshot = recordLastKnownQuoteInMemory(symbol, copy, nowInstant);
+                    if (l2Snapshot != null) {
+                        l2Writes.put(symbol, l2Snapshot);
+                    }
                     if (useQuoteCache && isQuoteFresh(copy, fetchedAtIst, holidays)) {
                         quoteCache.put(symbol, new CachedQuote(copyQuote(copy), nowInstant));
                     }
@@ -342,6 +350,9 @@ public class MarketDataApiClient {
                     }
                     residualMissing.add(symbol);
                 }
+            }
+            if (!l2Writes.isEmpty()) {
+                writeLastKnownQuotesAsync(l2Writes);
             }
             if (useQuoteCache && !residualMissing.isEmpty()) {
                 for (String symbol : residualMissing) {
@@ -358,6 +369,20 @@ public class MarketDataApiClient {
 
     void setQuoteBatchExecutor(Executor quoteBatchExecutor) {
         this.quoteBatchExecutor = quoteBatchExecutor;
+    }
+
+    void setLastKnownWriteExecutor(Executor lastKnownWriteExecutor) {
+        this.lastKnownWriteExecutor = lastKnownWriteExecutor;
+    }
+
+    @jakarta.annotation.PreDestroy
+    void shutdownExecutors() {
+        if (quoteBatchExecutor instanceof java.util.concurrent.ExecutorService service) {
+            service.shutdown();
+        }
+        if (lastKnownWriteExecutor instanceof java.util.concurrent.ExecutorService service) {
+            service.shutdown();
+        }
     }
 
     void setTotalQuoteTimeoutSeconds(long totalQuoteTimeoutSeconds) {
@@ -430,27 +455,69 @@ public class MarketDataApiClient {
         return null;
     }
 
-    private void writeLastKnownQuote(String symbol, MarketDataResponse quote) {
+    private Executor getLastKnownWriteExecutor() {
+        Executor configured = this.lastKnownWriteExecutor;
+        if (configured != null) {
+            return configured;
+        }
+        synchronized (lastKnownWriteExecutorLock) {
+            if (this.lastKnownWriteExecutor == null) {
+                this.lastKnownWriteExecutor = new ThreadPoolExecutor(
+                        L2_WRITE_CONCURRENCY,
+                        L2_WRITE_CONCURRENCY,
+                        60L,
+                        TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(L2_WRITE_QUEUE_CAPACITY),
+                        r -> {
+                            Thread thread = new Thread(r, "market-l2-quote-write");
+                            thread.setDaemon(true);
+                            return thread;
+                        },
+                        new ThreadPoolExecutor.DiscardOldestPolicy());
+            }
+            return this.lastKnownWriteExecutor;
+        }
+    }
+
+    private MarketDataResponse recordLastKnownQuoteInMemory(
+            String symbol, MarketDataResponse quote, Instant nowInstant) {
         if (symbol == null || quote == null || quote.getLastPrice() == null || quote.getLastPrice() <= 0) {
-            return;
+            return null;
         }
         MarketDataResponse copy = copyQuote(quote);
         if (copy.getTimestamp() == null) {
-            copy.setTimestamp(clock.instant());
+            copy.setTimestamp(nowInstant);
         }
         copy.setStale(false);
         lastKnownQuoteCache.put(symbol, copyQuote(copy));
+        return copy;
+    }
+
+    private void writeLastKnownQuotesAsync(Map<String, MarketDataResponse> l2Writes) {
         CacheManager manager = this.cacheManager;
-        if (manager == null) {
+        if (manager == null || l2Writes == null || l2Writes.isEmpty()) {
             return;
         }
         try {
-            Cache l2Cache = manager.getCache(LAST_KNOWN_QUOTE_CACHE_NAME);
-            if (l2Cache != null) {
-                l2Cache.put(symbol, copy);
-            }
-        } catch (Exception e) {
-            log.debug("L2 last-known quote write skipped for {}: {}", symbol, e.getMessage());
+            getLastKnownWriteExecutor().execute(() -> {
+                try {
+                    Cache l2Cache = manager.getCache(LAST_KNOWN_QUOTE_CACHE_NAME);
+                    if (l2Cache == null) {
+                        return;
+                    }
+                    for (Map.Entry<String, MarketDataResponse> entry : l2Writes.entrySet()) {
+                        try {
+                            l2Cache.put(entry.getKey(), entry.getValue());
+                        } catch (Exception e) {
+                            log.debug("L2 last-known quote write skipped for {}: {}", entry.getKey(), e.getMessage());
+                        }
+                    }
+                } catch (Exception e) {
+                    log.debug("L2 last-known quote batch write skipped: {}", e.getMessage());
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            log.debug("L2 last-known quote write queue saturated; skipped {} symbol(s)", l2Writes.size());
         }
     }
 
@@ -870,18 +937,36 @@ public class MarketDataApiClient {
         if (series == null) {
             return null;
         }
-        JsonNode candles = series.isArray() ? series : series.has("candles") ? series.get("candles") : series.get("data");
+        JsonNode candles = extractBarsArray(series);
         if (candles == null || !candles.isArray()) {
             return null;
         }
-        for (int i = candles.size() - 1; i >= 0; i--) {
-            JsonNode bar = candles.get(i);
+        LocalDate bestDate = null;
+        Double bestDatedClose = null;
+        Double lastUndatedClose = null;
+        for (JsonNode bar : candles) {
             Double close = readClose(bar);
-            if (close != null && close > 0) {
-                LocalDate barDate = readBarDate(bar);
-                if (barDate == null || !barDate.isAfter(asOf)) {
-                    return close;
-                }
+            if (close == null || close <= 0) {
+                continue;
+            }
+            LocalDate barDate = readBarDate(bar);
+            if (barDate == null) {
+                lastUndatedClose = close;
+            } else if (!barDate.isAfter(asOf) && (bestDate == null || !barDate.isBefore(bestDate))) {
+                bestDate = barDate;
+                bestDatedClose = close;
+            }
+        }
+        return bestDatedClose != null ? bestDatedClose : lastUndatedClose;
+    }
+
+    private static JsonNode extractBarsArray(JsonNode series) {
+        if (series.isArray()) {
+            return series;
+        }
+        for (String field : new String[]{"dataPoints", "candles", "data"}) {
+            if (series.has(field)) {
+                return series.get(field);
             }
         }
         return null;
@@ -908,23 +993,37 @@ public class MarketDataApiClient {
             return null;
         }
         try {
-            if (bar.has("date")) {
-                return java.time.LocalDate.parse(bar.get("date").asText().substring(0, 10));
-            }
-            if (bar.has("timestamp")) {
-                String ts = bar.get("timestamp").asText();
-                if (ts.length() >= 10) {
-                    return java.time.LocalDate.parse(ts.substring(0, 10));
+            for (String field : new String[]{"date", "timestamp", "time"}) {
+                if (bar.has(field)) {
+                    LocalDate parsed = parseBarDateNode(bar.get(field));
+                    if (parsed != null) {
+                        return parsed;
+                    }
                 }
             }
-            if (bar.isArray() && bar.size() > 0 && bar.get(0).isTextual()) {
-                String ts = bar.get(0).asText();
-                if (ts.length() >= 10) {
-                    return java.time.LocalDate.parse(ts.substring(0, 10));
-                }
+            if (bar.isArray() && bar.size() > 0) {
+                return parseBarDateNode(bar.get(0));
             }
         } catch (Exception ignored) {
             return null;
+        }
+        return null;
+    }
+
+    private static java.time.LocalDate parseBarDateNode(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (node.isNumber()) {
+            long value = node.asLong();
+            Instant instant = value >= 1_000_000_000_000L
+                    ? Instant.ofEpochMilli(value)
+                    : Instant.ofEpochSecond(value);
+            return instant.atZone(MARKET_ZONE).toLocalDate();
+        }
+        String ts = node.asText("").trim();
+        if (ts.length() >= 10) {
+            return java.time.LocalDate.parse(ts.substring(0, 10));
         }
         return null;
     }

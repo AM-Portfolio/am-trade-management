@@ -414,6 +414,36 @@ class TradeManagementServiceImplTest {
         assertTrue(old.priceStale());
     }
 
+    @Test
+    void getOpenTradeValuations_routesListedEtfWithInfIsinToEquityQuotesInsteadOfMfCatalog() {
+        TradeDetails etf = openTrade("t-etf-gold", "p-1", LocalDate.of(2026, 12, 1), "GOLDBEES");
+        etf.setInstrumentInfo(am.trade.common.models.InstrumentInfo.builder()
+                .symbol("GOLDBEES")
+                .isin("INF204KB17I5")
+                .description("NIPPON INDIA ETF GOLD BEES")
+                .build());
+
+        when(tradeDetailsService.findOpenModelsByUserIdAndTradeIds("test-user", List.of("t-etf-gold")))
+                .thenReturn(List.of(etf));
+        when(marketDataApiClient.getQuotes(List.of("GOLDBEES")))
+                .thenReturn(Map.of("GOLDBEES", MarketDataResponse.builder()
+                        .lastPrice(72.5)
+                        .previousClose(71.5)
+                        .timestamp(java.time.Instant.parse("2026-12-08T10:30:00Z"))
+                        .stale(false)
+                        .build()));
+
+        List<am.trade.api.service.TradeValuation> valuations =
+                tradeManagementService.getOpenTradeValuations(List.of("t-etf-gold"));
+
+        assertEquals(1, valuations.size());
+        assertEquals(BigDecimal.valueOf(72.5), valuations.get(0).currentPrice());
+        assertEquals(new BigDecimal("2.0"), valuations.get(0).todayProfitLoss());
+        assertEquals(java.time.Instant.parse("2026-12-08T10:30:00Z"), valuations.get(0).quoteTimestamp());
+        assertFalse(valuations.get(0).priceStale());
+        org.mockito.Mockito.verifyNoInteractions(mutualFundNavClient);
+    }
+
     private TradeDetails openTrade(String id, String portfolioId, LocalDate date, String symbol) {
         TradeDetails trade = createTrade(id, portfolioId, date.atStartOfDay());
         trade.setSymbol(symbol);

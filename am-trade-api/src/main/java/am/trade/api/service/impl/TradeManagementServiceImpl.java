@@ -1109,9 +1109,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
             String symbol = trade.getSymbol();
             String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
-            if (!SchemeMfInstrumentClassifier.quarantineEquityLtp(symbol, isin, name)
-                    && !SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)
-                    && !SchemeMfInstrumentClassifier.isSchemeMfIsin(symbol)) {
+            if (!SchemeMfInstrumentClassifier.quarantineEquityLtp(symbol, isin, name)) {
                 continue;
             }
             String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(symbol, isin);
@@ -1168,6 +1166,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
 
         List<TradeDetails> enriched = new ArrayList<>();
         List<TradeDetails> toPersist = new ArrayList<>();
+        int pricedCount = 0;
         for (TradeDetails trade : mfTrades) {
             String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
             String key = SchemeMfInstrumentClassifier.schemeMfIsinKey(trade.getSymbol(), isin);
@@ -1218,6 +1217,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             }
 
             trade.setCurrentPrice(BigDecimal.valueOf(mark.nav()));
+            pricedCount++;
             if (freshnessOut != null && trade.getTradeId() != null) {
                 freshnessOut.put(
                         trade.getTradeId(),
@@ -1292,8 +1292,8 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 log.warn("Failed to persist MF catalog heals: {}", e.getMessage());
             }
         }
-        log.info("[enrichWithLivePrices] MF catalog priced {} / {} scheme trades",
-                enriched.size(), mfTrades.size());
+        log.info("[enrichWithLivePrices] MF catalog priced {} / {} scheme trades (handled={})",
+                pricedCount, mfTrades.size(), enriched.size());
         return enriched;
     }
 
