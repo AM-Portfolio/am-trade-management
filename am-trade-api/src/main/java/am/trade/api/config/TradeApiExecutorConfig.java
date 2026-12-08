@@ -18,11 +18,6 @@ public class TradeApiExecutorConfig {
         return createBoundedExecutor(6, 6, 128, "trade-hist-close-");
     }
 
-    @Bean(name = "mfCatalogSearchExecutor")
-    public ThreadPoolTaskExecutor mfCatalogSearchExecutor() {
-        return createBoundedExecutor(4, 4, 256, "mf-nav-search-");
-    }
-
     private static ThreadPoolTaskExecutor createBoundedExecutor(
             int corePoolSize, int maxPoolSize, int queueCapacity, String prefix) {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();

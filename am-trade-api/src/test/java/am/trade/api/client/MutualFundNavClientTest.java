@@ -69,21 +69,6 @@ class MutualFundNavClientTest {
     }
 
     @Test
-    void parseSearchFirst_takesFirstPricedItem() {
-        Map<String, Object> body = Map.of(
-                "items", List.of(
-                        Map.of(
-                                "isin", "INF206A01022",
-                                "schemeName", "QUANT SMALL CAP FUND REGULAR PLAN",
-                                "nav", 221.7667,
-                                "navDate", "2026-11-26")));
-        MutualFundNavMark mark = MutualFundNavClient.parseSearchFirst(body);
-        assertNotNull(mark);
-        assertTrue(mark.schemeName().toUpperCase().contains("QUANT SMALL CAP"));
-        assertEquals(221.7667, mark.nav(), 1e-4);
-    }
-
-    @Test
     @SuppressWarnings("unchecked")
     void resolveMarks_batchesAllIsinsAndNegativeCachesMisses() {
         RestTemplate restTemplate = mock(RestTemplate.class);
@@ -104,13 +89,6 @@ class MutualFundNavClientTest {
                 any(ParameterizedTypeReference.class)))
                 .thenReturn(ResponseEntity.ok(batchBody));
 
-        when(restTemplate.exchange(
-                eq(URI.create("https://mf-catalog.local/v1/mutual-fund/search?q=Missing+Fund&limit=5")),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class)))
-                .thenReturn(ResponseEntity.ok(Map.of("items", List.of())));
-
         Map<String, String> inputs = new LinkedHashMap<>();
         inputs.put("INF247L01999", "Motilal Oswal Fund");
         inputs.put("INF000000001", "Missing Fund Direct Growth");
@@ -127,51 +105,26 @@ class MutualFundNavClientTest {
                 eq(HttpMethod.POST),
                 any(HttpEntity.class),
                 any(ParameterizedTypeReference.class));
-        verify(restTemplate, times(1)).exchange(
-                eq(URI.create("https://mf-catalog.local/v1/mutual-fund/search?q=Missing+Fund&limit=5")),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class));
+        org.mockito.Mockito.verifyNoMoreInteractions(restTemplate);
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void resolveMarks_bridgesSearchHitAndSkipsRepeatSearchForSharedQuery() {
+    void resolveMarks_ignoresUnrequestedRegularIdcwNavForDirectGrowth() {
         RestTemplate restTemplate = mock(RestTemplate.class);
         MutualFundNavClient client = new MutualFundNavClient(restTemplate, "https://mf-catalog.local", 200, 10);
-
         when(restTemplate.exchange(
                 eq(URI.create("https://mf-catalog.local/v1/mutual-fund/nav/batch")),
-                eq(HttpMethod.POST),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class)))
-                .thenReturn(ResponseEntity.ok(Map.of("marks", List.of())));
+                eq(HttpMethod.POST), any(HttpEntity.class), any(ParameterizedTypeReference.class)))
+                .thenReturn(ResponseEntity.ok(Map.of("marks", List.of(Map.of(
+                        "isin", "INF879O01324", "schemeName", "Parag Parikh Flexi Cap Regular IDCW",
+                        "nav", 88.1102)))));
 
-        when(restTemplate.exchange(
-                eq(URI.create("https://mf-catalog.local/v1/mutual-fund/search?q=Quant+Small+Cap+Fund&limit=5")),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class)))
-                .thenReturn(ResponseEntity.ok(Map.of(
-                        "items", List.of(Map.of(
-                                "isin", "INF966L01689",
-                                "schemeName", "Quant Small Cap Fund Direct Plan",
-                                "nav", 250.25,
-                                "navDate", "2026-12-04")))));
-
-        Map<String, String> inputs = new LinkedHashMap<>();
-        inputs.put("INF206A01022", "Quant Small Cap Fund Regular Plan Growth");
-        inputs.put("INF206A01023", "Quant Small Cap Fund Direct Plan Growth");
-
-        Map<String, MutualFundNavMark> resolved = client.resolveMarks(inputs);
-        assertEquals(2, resolved.size());
-        assertEquals(250.25, resolved.get("INF206A01022").nav(), 1e-6);
-        assertEquals(250.25, resolved.get("INF206A01023").nav(), 1e-6);
-        verify(restTemplate, times(1)).exchange(
-                eq(URI.create("https://mf-catalog.local/v1/mutual-fund/search?q=Quant+Small+Cap+Fund&limit=5")),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class));
+        assertTrue(client.resolveMarks(Map.of(
+                "INF879O01027", "Parag Parikh Flexi Cap Direct Growth")).isEmpty());
+        verify(restTemplate).exchange(eq(URI.create("https://mf-catalog.local/v1/mutual-fund/nav/batch")),
+                eq(HttpMethod.POST), any(HttpEntity.class), any(ParameterizedTypeReference.class));
+        org.mockito.Mockito.verifyNoMoreInteractions(restTemplate);
     }
 
     @Test
@@ -222,7 +175,33 @@ class MutualFundNavClientTest {
                 eq(HttpMethod.POST),
                 any(HttpEntity.class),
                 any(ParameterizedTypeReference.class));
-        client.shutdownFallbackExecutor();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void catalogFailureUsesOnlyVerifiedLastKnownNavAndKeepsItsDate() {
+        RestTemplate restTemplate = mock(RestTemplate.class);
+        MutualFundNavClient client = new MutualFundNavClient(restTemplate, "https://mf-catalog.local", 200, 10);
+        String isin = "INF247L01999";
+        when(restTemplate.exchange(any(URI.class), eq(HttpMethod.POST),
+                any(HttpEntity.class), any(ParameterizedTypeReference.class)))
+                .thenReturn(ResponseEntity.ok(Map.of("marks", List.of(Map.of(
+                        "isin", isin, "nav", 42.5, "navDate", "2026-12-04")))))
+                .thenThrow(new RestClientException("catalog unavailable"));
+
+        assertTrue(!client.getMarks(List.of(isin)).get(isin).lastKnown());
+        var freshCache = (com.github.benmanes.caffeine.cache.Cache<?, ?>)
+                org.springframework.test.util.ReflectionTestUtils.getField(client, "markByIsin");
+        freshCache.invalidateAll();
+
+        var fallback = client.getMarks(List.of(isin, "INF000000001"));
+        assertEquals(1, fallback.size());
+        assertEquals(LocalDate.of(2026, 12, 4), fallback.get(isin).navDate());
+        assertEquals(42.5, fallback.get(isin).nav(), 1e-6);
+        assertTrue(fallback.get(isin).lastKnown());
+        verify(restTemplate, times(2)).exchange(any(URI.class), eq(HttpMethod.POST),
+                any(HttpEntity.class), any(ParameterizedTypeReference.class));
+        org.mockito.Mockito.verifyNoMoreInteractions(restTemplate);
     }
 
     @Test
@@ -246,13 +225,6 @@ class MutualFundNavClientTest {
                 any(HttpEntity.class),
                 any(ParameterizedTypeReference.class)))
                 .thenReturn(ResponseEntity.ok(Map.of("marks", marks)));
-        when(restTemplate.exchange(
-                any(URI.class),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                any(ParameterizedTypeReference.class)))
-                .thenReturn(ResponseEntity.ok(Map.of("items", List.of())));
-
         Map<String, MutualFundNavMark> cold = client.resolveMarks(inputs);
         assertEquals(32, cold.size());
 
@@ -271,6 +243,5 @@ class MutualFundNavClientTest {
                 eq(HttpMethod.POST),
                 any(HttpEntity.class),
                 any(ParameterizedTypeReference.class));
-        client.shutdownFallbackExecutor();
     }
 }

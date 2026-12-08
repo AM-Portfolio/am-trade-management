@@ -1208,7 +1208,11 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                 changed = true;
             }
 
-            if (mark == null || mark.nav() <= 0) {
+            if (mark == null || !key.equalsIgnoreCase(mark.isin()) || mark.nav() <= 0) {
+                if (freshnessOut != null) {
+                    // The valuation endpoint must not reuse a stored price with unverified NAV identity.
+                    trade.setCurrentPrice(null);
+                }
                 if (changed && trade.getTradeId() != null) {
                     toPersist.add(trade);
                 }
@@ -1221,7 +1225,7 @@ public class TradeManagementServiceImpl implements TradeManagementService {
             if (freshnessOut != null && trade.getTradeId() != null) {
                 freshnessOut.put(
                         trade.getTradeId(),
-                        new QuoteFreshness(toMfNavTimestamp(mark.navDate()), isMfNavStale(mark.navDate())));
+                        new QuoteFreshness(toMfNavTimestamp(mark.navDate()), mark.lastKnown() || isMfNavStale(mark.navDate())));
             }
             if (trade.getTradePositionType() == null) {
                 trade.setTradePositionType(am.trade.models.enums.TradePositionType.LONG);
