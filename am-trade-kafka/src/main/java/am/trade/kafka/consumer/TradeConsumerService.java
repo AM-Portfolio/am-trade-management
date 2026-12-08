@@ -20,6 +20,7 @@ import am.trade.kafka.service.KafkaIdempotencyService;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
 import am.trade.services.service.TradeDetailsService;
 import am.trade.services.service.TradeProcessingService;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.publisher.TradeHoldingEventPublisher;
 import am.trade.common.models.TradeDetails;
 
@@ -57,6 +58,12 @@ public class TradeConsumerService {
      * See {@link KafkaIdempotencyService} for the full explanation.
      */
     private final KafkaIdempotencyService kafkaIdempotencyService;
+    private org.springframework.cache.CacheManager cacheManager;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCacheManager(org.springframework.cache.CacheManager cacheManager) {
+        this.cacheManager = cacheManager;
+    }
 
 
     public TradeConsumerService(ObjectMapper objectMapper,
@@ -106,6 +113,7 @@ public class TradeConsumerService {
         //   b) After all retries fail: publish to the .DLT topic and commit the offset
         try {
             processMessage(event);
+            TradeReadSnapshotCache.invalidateUser(cacheManager, event.getUserId());
         } catch (Exception e) {
             log.error("Failed processing trade eventId={} userId={} portfolioId={}: {}",
                     messageId, event.getUserId(), event.getPortfolioId(), e.toString(), e);

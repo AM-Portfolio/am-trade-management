@@ -4,6 +4,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.UUID;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ArrayBlockingQueue;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,19 +23,27 @@ import am.trade.common.models.TradeDetails;
 import am.trade.exceptions.TradeException;
 import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.TradeDetailsService;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.cache.CacheManager;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class PortfolioApiServiceImpl implements PortfolioApiService {
 
+    private static final ThreadPoolExecutor REMOTE_DELETE_EXECUTOR = new ThreadPoolExecutor(
+            2, 4, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(200),
+            r -> { Thread t = new Thread(r, "portfolio-remote-delete"); t.setDaemon(true); return t; },
+            new ThreadPoolExecutor.AbortPolicy());
+
     private final PortfolioPersistenceService portfolioPersistenceService;
     private final TradeApiService tradeApiService;
     private final TradeDetailsService tradeDetailsService;
     private final AmPortfolioDeleteClient amPortfolioDeleteClient;
+    private final CacheManager cacheManager;
 
     @Override
     @Transactional
@@ -144,7 +155,8 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             // return 204 (ghost remains). Map transport/config errors to a clean 503 body —
             // do not swallow like the local-present path below (local delete already succeeded).
             try {
-                amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId);
+                timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
+                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
             } catch (IllegalStateException e) {
                 log.error("am-portfolio sync-delete failed for portfolio-only book portfolioId={}: {}",
                         portfolioId, e.getMessage());
@@ -154,8 +166,8 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
                         HttpStatus.SERVICE_UNAVAILABLE);
             }
             try {
-                tradeApiService.publishBulkPortfolioSyncEvent(
-                        portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO");
+                timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                        portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO"));
             } catch (Exception e) {
                 log.warn("Backup DELETE_PORTFOLIO Kafka dispatch failed after sync delete portfolioId={}: {}",
                         portfolioId, e.getMessage());
@@ -170,31 +182,44 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             throw new IllegalArgumentException("You are not authorized to delete this portfolio");
         }
 
+        List<TradeDetails> trades = new ArrayList<>();
         if (deleteTrades) {
-            log.info("Deleting all trades for portfolio: {}", portfolioId);
-            List<TradeDetails> trades = tradeDetailsService.findModelsByPortfolioId(portfolioId);
-            for (TradeDetails trade : trades) {
-                // Delete trade from local DB directly
-                tradeDetailsService.deleteByTradeId(trade.getTradeId());
-            }
-            // Send ONE Kafka message for portfolio and all trades
-            tradeApiService.publishBulkPortfolioSyncEvent(portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO");
-        } else {
-            log.info("Leaving trades orphaned for portfolio: {}", portfolioId);
-            // Send ONE Kafka message for the empty portfolio
-            tradeApiService.publishBulkPortfolioSyncEvent(portfolioId, existingPortfolio.getName(), userId, new ArrayList<>(), "DELETE_PORTFOLIO");
+            timeDeleteStage("local_trade_delete", () -> {
+                trades.addAll(tradeDetailsService.findModelsByPortfolioId(portfolioId));
+                tradeDetailsService.deletePortfolioTradeSnapshot(
+                        portfolioId, trades.stream().map(TradeDetails::getTradeId).toList());
+                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
+            });
         }
+        timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO"));
 
-        portfolioPersistenceService.deleteByPortfolioId(portfolioId);
+        timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
 
         // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts
         // when Kafka fan-out is slow/missed. 404 is treated as success by the client.
         try {
-            amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId);
-        } catch (Exception e) {
-            log.warn("am-portfolio sync-delete after local trade delete failed portfolioId={}: {}",
-                    portfolioId, e.getMessage());
+            REMOTE_DELETE_EXECUTOR.execute(() -> {
+                try {
+                    timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
+                } catch (Exception e) {
+                    log.warn("am-portfolio async delete sync failed portfolioId={}: {}", portfolioId, e.getMessage());
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            log.warn("Remote portfolio delete queue full; Kafka sync remains available portfolioId={}", portfolioId);
+        }
+    }
+
+    private void timeDeleteStage(String stage, Runnable operation) {
+        long start = System.nanoTime();
+        try {
+            operation.run();
+        } finally {
+            log.info("Portfolio deletion stage={} durationMs={}", stage,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         }
     }
 }

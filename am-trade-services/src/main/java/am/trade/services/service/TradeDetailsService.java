@@ -14,12 +14,16 @@ import java.util.Optional;
  * Custom repository interface for returning TradeDetails domain models directly
  */
 public interface TradeDetailsService {
+
+    Optional<LocalDateTime> findLatestEntryTimestamp(String userId, String portfolioId, List<String> excludedPortfolioIds);
     
     Optional<TradeDetails> findModelById(String id);
     
     Optional<TradeDetails> findModelByTradeId(String tradeId);
     
     void deleteByTradeId(String tradeId);
+
+    void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds);
     
     void deleteByPortfolioId(String portfolioId);
     
@@ -87,6 +91,8 @@ public interface TradeDetailsService {
      * @return List of trade details matching the provided IDs
      */
     List<TradeDetails> findModelsByTradeIds(List<String> tradeIds);
+
+    List<TradeDetails> findOpenModelsByUserIdAndTradeIds(String userId, List<String> tradeIds);
     
     /**
      * Find trade details by portfolio IDs and entry timestamp between given dates

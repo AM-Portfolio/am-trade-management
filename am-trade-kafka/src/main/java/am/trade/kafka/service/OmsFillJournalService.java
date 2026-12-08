@@ -8,6 +8,7 @@ import am.trade.models.enums.TradePositionType;
 import am.trade.models.enums.TradeStatus;
 import am.trade.models.kafka.EquityPosition;
 import am.trade.models.kafka.PortfolioSyncEvent;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.publisher.TradeHoldingEventPublisher;
 import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
@@ -22,6 +23,7 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -34,6 +36,7 @@ public class OmsFillJournalService {
     private final TradeProcessingService tradeProcessingService;
     private final TradeHoldingEventPublisher tradeHoldingEventPublisher;
     private final PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
+    private final CacheManager cacheManager;
 
     @CacheEvict(cacheNames = {"analyticsCache", "portfolioSummary", "tradeSummaryCache"}, allEntries = true)
     public void apply(OmsFillEvent fill) {
@@ -52,9 +55,10 @@ public class OmsFillJournalService {
         String action = fill.getAction() == null ? "BUY" : fill.getAction().toUpperCase();
         if ("SELL".equals(action)) {
             applySell(fill, portfolio);
-            return;
+        } else {
+            applyBuy(fill, portfolio);
         }
-        applyBuy(fill, portfolio);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, fill.getOwnerId());
     }
 
     private void applyBuy(OmsFillEvent fill, PortfolioModel portfolio) {

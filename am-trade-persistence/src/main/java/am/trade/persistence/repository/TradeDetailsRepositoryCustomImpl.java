@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Repository
@@ -20,6 +22,24 @@ public class TradeDetailsRepositoryCustomImpl implements TradeDetailsRepositoryC
 
     @Autowired
     private MongoTemplate mongoTemplate;
+
+    @Override
+    public Optional<LocalDateTime> findLatestEntryTimestamp(
+            String userId, String portfolioId, List<String> excludedPortfolioIds) {
+        Query query = Query.query(Criteria.where("userId").is(userId)
+                .and("entryInfo.timestamp").exists(true).ne(null));
+        if (portfolioId != null) {
+            query.addCriteria(Criteria.where("portfolioId").is(portfolioId));
+        } else if (!excludedPortfolioIds.isEmpty()) {
+            query.addCriteria(Criteria.where("portfolioId").nin(excludedPortfolioIds));
+        }
+        query.with(Sort.by(Sort.Direction.DESC, "entryInfo.timestamp")).limit(1);
+        query.fields().include("entryInfo.timestamp").exclude("_id");
+
+        return Optional.ofNullable(mongoTemplate.findOne(query, TradeDetailsEntity.class))
+                .map(TradeDetailsEntity::getEntryInfo)
+                .map(entry -> entry.getTimestamp());
+    }
 
     @Override
     public Page<TradeDetailsEntity> findByFilters(

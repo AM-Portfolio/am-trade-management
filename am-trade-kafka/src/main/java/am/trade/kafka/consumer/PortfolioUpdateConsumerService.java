@@ -8,6 +8,7 @@ import am.trade.models.enums.TradePositionType;
 import am.trade.models.enums.TradeStatus;
 import am.trade.models.kafka.inbound.InboundEquityModel;
 import am.trade.models.kafka.inbound.PortfolioUpdateInboundEvent;
+import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.service.PortfolioService;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
 import am.trade.services.service.TradeDetailsService;
@@ -24,6 +25,7 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Service;
 import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.CacheManager;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
@@ -79,6 +81,7 @@ public class PortfolioUpdateConsumerService {
     private final TradeProcessingService tradeProcessingService;
     private final TradeSummaryService tradeSummaryService;
     private final PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
+    private final CacheManager cacheManager;
 
     @Value("${app.demo.portfolio-id:}")
     private String demoPortfolioId;
@@ -111,6 +114,7 @@ public class PortfolioUpdateConsumerService {
         }
 
         processInboundPortfolioEvent(event);
+        TradeReadSnapshotCache.invalidateUser(cacheManager, event.getUserId());
 
         acknowledgment.acknowledge();
         log.info("Portfolio update message processed and acknowledged successfully");

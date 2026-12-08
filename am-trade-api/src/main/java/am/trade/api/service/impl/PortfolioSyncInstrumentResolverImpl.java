@@ -101,7 +101,9 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
         String isin = extractIsinKey(trade);
         String symbol = trade.getSymbol();
         String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
-        if (!SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
+        if (SchemeMfInstrumentClassifier.looksLikeListedEtfTicker(symbol)
+                || SchemeMfInstrumentClassifier.nameSuggestsEtf(name)
+                || !SchemeMfInstrumentClassifier.isSchemeMfIsin(isin)) {
             return;
         }
         String isinKey = isin.trim().toUpperCase(Locale.ROOT);
@@ -132,16 +134,30 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
     private void applySchemeMfDisplayIdentity(TradeDetails trade, String isinKey) {
         InstrumentInfo ii = ensureInstrumentInfo(trade);
         ii.setIsin(isinKey);
+        String existingDesc = ii.getDescription();
         String brokerDesc = SchemeMfInstrumentClassifier.usableSchemeMfBrokerDescription(
-                ii.getDescription(), isinKey);
+                existingDesc, isinKey);
         String displayName = SchemeMfDisplayNames.resolveDisplayName(null, brokerDesc, isinKey);
         String displaySymbol = SchemeMfDisplayNames.resolveDisplaySymbol(null, brokerDesc, isinKey);
-        if (displayName != null) {
+        boolean descNeedsClean = existingDesc == null || existingDesc.isBlank()
+                || brokerDesc == null
+                || existingDesc.contains("#")
+                || SchemeMfInstrumentClassifier.isSchemeMfIsin(existingDesc);
+        if (displayName != null && descNeedsClean) {
             ii.setDescription(displayName);
         }
-        if (displaySymbol != null) {
+        String existingSymbol = trade.getSymbol();
+        boolean symbolNeedsClean = existingSymbol == null || existingSymbol.isBlank()
+                || SchemeMfInstrumentClassifier.isSchemeMfIsin(existingSymbol)
+                || SchemeMfInstrumentClassifier.isUnsafeNameToTickerMap(existingDesc, existingSymbol)
+                || existingSymbol.contains("#")
+                || existingSymbol.toUpperCase(Locale.ROOT).contains("MF-");
+        if (displaySymbol != null && symbolNeedsClean) {
             trade.setSymbol(displaySymbol);
             ii.setSymbol(displaySymbol);
+        } else if (existingSymbol != null && !existingSymbol.isBlank()
+                && (ii.getSymbol() == null || ii.getSymbol().isBlank())) {
+            ii.setSymbol(existingSymbol);
         }
     }
 
@@ -152,10 +168,7 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
         String symbol = trade.getSymbol();
         String isin = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getIsin() : null;
         String name = trade.getInstrumentInfo() != null ? trade.getInstrumentInfo().getDescription() : null;
-        if (SchemeMfInstrumentClassifier.mustKeepIsinBookKey(symbol, isin, name)) {
-            return true;
-        }
-        return SchemeMfInstrumentClassifier.isSchemeMfIsin(extractIsinKey(trade));
+        return SchemeMfInstrumentClassifier.mustKeepIsinBookKey(symbol, isin, name);
     }
 
     private void applySymbolNameFallback(List<TradeDetails> trades, Set<TradeDetails> skipTrades) {
@@ -269,8 +282,8 @@ public class PortfolioSyncInstrumentResolverImpl implements PortfolioSyncInstrum
         boolean symbolIsIsin = currentSymbol != null && validationUtils.isValidIsin(currentSymbol.trim());
 
         if (isinKey != null && resolved.containsKey(isinKey)) {
-            // Never apply equity ticker to scheme MF ISINs (defense in depth).
-            if (SchemeMfInstrumentClassifier.isSchemeMfIsin(isinKey)) {
+            // Never apply equity ticker to scheme MF ISINs (defense in depth), while allowing listed ETFs.
+            if (isSchemeMfTrade(trade)) {
                 applySchemeMfKeepIsin(trade);
                 return true;
             }

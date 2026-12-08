@@ -34,6 +34,11 @@ public interface TradeApiService {
      * @return Page of trade details
      */
     Page<TradeDetails> getTradeDetailsByPortfolioAndSymbolsPage(String portfolioId, List<String> symbols, Pageable pageable);
+
+    default Page<TradeDetails> getTradeDetailsByPortfolioAndSymbolsPage(
+            String portfolioId, List<String> symbols, Pageable pageable, boolean includeLivePrices) {
+        return getTradeDetailsByPortfolioAndSymbolsPage(portfolioId, symbols, pageable);
+    }
     
     /**
      * Add a new trade

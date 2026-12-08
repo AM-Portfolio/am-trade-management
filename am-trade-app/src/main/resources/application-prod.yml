@@ -1,5 +1,10 @@
 # Production environment configuration
 am:
+  trade:
+    # Use the shared Redis cache for holdings, calendar and trade read snapshots.
+    # Keep an environment override for a controlled rollback.
+    cache:
+      enabled: ${AM_TRADE_CACHE_ENABLED:true}
   cors:
     allowed-origin-patterns: https://am-dev.asrax.in,https://*.asrax.in
 

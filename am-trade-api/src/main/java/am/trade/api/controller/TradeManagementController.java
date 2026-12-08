@@ -1,6 +1,7 @@
 package am.trade.api.controller;
 
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.api.service.TradeManagementService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -34,6 +35,19 @@ public class TradeManagementController {
 
     private final TradeManagementService tradeManagementService;
 
+    @Operation(summary = "Get the latest trade date for opening the calendar")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Latest activity found"),
+            @ApiResponse(responseCode = "204", description = "No dated trades in scope")
+    })
+    @GetMapping("/calendar/latest-activity")
+    public ResponseEntity<CalendarLatestActivity> getLatestCalendarActivity(
+            @RequestParam(required = false) String portfolioId) {
+        return tradeManagementService.getLatestCalendarActivity(portfolioId)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> ResponseEntity.noContent().build());
+    }
+
     /**
      * Get trade details for a specific day
      * 
@@ -50,10 +64,11 @@ public class TradeManagementController {
     @GetMapping("/calendar/day")
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByDay(
             @Parameter(description = "Date to retrieve trade details for (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         log.info("Fetching trade details for date: {} and portfolio: {}", date, portfolioId);
-        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDay(date, portfolioId);
+        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDay(date, portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 
@@ -75,11 +90,12 @@ public class TradeManagementController {
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByMonth(
             @Parameter(description = "Year") @RequestParam int year,
             @Parameter(description = "Month (1-12)") @RequestParam int month,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         log.info("Fetching trade details for year: {}, month: {} and portfolio: {}", year, month, portfolioId);
         Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByMonth(year, month,
-                portfolioId);
+                portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 
@@ -155,15 +171,16 @@ public class TradeManagementController {
     public ResponseEntity<Map<String, List<TradeDetails>>> getTradeDetailsByDateRange(
             @Parameter(description = "Start date of the range (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
             @Parameter(description = "End date of the range (format: yyyy-MM-dd)") @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
-            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId) {
+            @Parameter(description = "Optional portfolio ID to filter trades") @RequestParam(required = false) String portfolioId,
+            @RequestParam(defaultValue = "true") boolean includeLivePrices) {
 
         if (startDate.isAfter(endDate)) {
             return ResponseEntity.badRequest().build();
         }
 
         log.info("Fetching trade details from {} to {} for portfolio: {}", startDate, endDate, portfolioId);
-        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDateRange(startDate,
-                endDate, portfolioId);
+        Map<String, List<TradeDetails>> tradeDetails = tradeManagementService.getTradeDetailsByDateRange(
+                startDate, endDate, portfolioId, includeLivePrices);
         return ResponseEntity.ok(tradeDetails);
     }
 

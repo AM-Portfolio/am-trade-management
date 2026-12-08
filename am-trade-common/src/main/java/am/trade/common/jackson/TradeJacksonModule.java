@@ -27,6 +27,12 @@ public class TradeJacksonModule extends SimpleModule {
         addDeserializer(TradeTagCategories.class, new EnumLikeDeserializer<>(TradeTagCategories.class));
         addKeySerializer(TradeTagCategories.class, new EnumLikeKeySerializer<>(TradeTagCategories.class));
         addKeyDeserializer(TradeTagCategories.class, new EnumLikeKeyDeserializer(TradeTagCategories.class));
+        addKeyDeserializer(AssetClass.class, new KeyDeserializer() {
+            @Override
+            public AssetClass deserializeKey(String key, DeserializationContext context) {
+                return AssetClass.fromCode(key, null);
+            }
+        });
         
         // Add other enum-like classes
         registerEnumLikeClass(TechnicalEntryReason.class);

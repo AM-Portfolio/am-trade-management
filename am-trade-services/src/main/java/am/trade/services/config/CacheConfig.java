@@ -49,14 +49,32 @@ public class CacheConfig {
         @Value("${cache.portfolio-summary.expiry-minutes:5}")
         private long portfolioSummaryExpiryMinutes;
 
+        @Value("${cache.trade-read-snapshot.expiry-seconds:20}")
+        private long tradeReadSnapshotExpirySeconds;
+
+        @Value("${cache.trade-read-stale-snapshot.expiry-minutes:15}")
+        private long tradeReadStaleSnapshotExpiryMinutes;
+
+        @Value("${cache.trade-read-snapshot-version.expiry-minutes:60}")
+        private long tradeReadSnapshotVersionExpiryMinutes;
+
+        @Value("${cache.market-data-last-known.expiry-hours:72}")
+        private long marketDataLastKnownExpiryHours = 72L;
+
         @Value("${spring.data.redis.host:localhost}")
         private String redisHost;
 
         @Value("${spring.data.redis.port:6379}")
         private int redisPort;
 
+        @Value("${spring.data.redis.username:}")
+        private String redisUsername;
+
         @Value("${spring.data.redis.password:}")
         private String redisPassword;
+
+        @Value("${spring.data.redis.key-prefix:${REDIS_KEY_PREFIX:}}")
+        private String redisKeyPrefix;
 
         /**
          * Custom Lettuce connection factory with MicrometerTracing injected.
@@ -69,6 +87,10 @@ public class CacheConfig {
                 RedisStandaloneConfiguration redisConfig = new RedisStandaloneConfiguration();
                 redisConfig.setHostName(redisHost);
                 redisConfig.setPort(redisPort);
+
+                if (redisUsername != null && !redisUsername.isBlank()) {
+                        redisConfig.setUsername(redisUsername);
+                }
 
                 if (redisPassword != null && !redisPassword.isBlank()) {
                         redisConfig.setPassword(redisPassword);
@@ -87,6 +109,7 @@ public class CacheConfig {
         @Bean
         public CacheManager cacheManager(RedisConnectionFactory redisConnectionFactory, ObjectMapper objectMapper) {
                 ObjectMapper cacheObjectMapper = objectMapper.copy();
+                cacheObjectMapper.findAndRegisterModules();
 
                 PolymorphicTypeValidator ptv = BasicPolymorphicTypeValidator.builder()
                                 .allowIfSubType(Object.class)
@@ -102,6 +125,10 @@ public class CacheConfig {
                                 .serializeValuesWith(
                                                 RedisSerializationContext.SerializationPair.fromSerializer(serializer))
                                 .entryTtl(Duration.ofMinutes(10));
+                String normalizedPrefix = normalizeKeyPrefix(redisKeyPrefix);
+                if (!normalizedPrefix.isEmpty()) {
+                        defaultConfig = defaultConfig.prefixCacheNameWith(normalizedPrefix);
+                }
 
                 Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
 
@@ -110,10 +137,29 @@ public class CacheConfig {
                 cacheConfigurations.put("portfolioSummary",
                                 defaultConfig.entryTtl(Duration.ofMinutes(portfolioSummaryExpiryMinutes)));
                 cacheConfigurations.put("tradeDomainCache", defaultConfig.entryTtl(Duration.ofMinutes(10)));
+                cacheConfigurations.put("tradeReadSnapshot", defaultConfig.entryTtl(
+                                Duration.ofSeconds(Math.max(1, tradeReadSnapshotExpirySeconds))));
+                cacheConfigurations.put("tradeReadStaleSnapshot", defaultConfig.entryTtl(
+                                Duration.ofMinutes(Math.max(1, tradeReadStaleSnapshotExpiryMinutes))));
+                cacheConfigurations.put("tradeReadSnapshotVersion", defaultConfig.entryTtl(
+                                Duration.ofMinutes(Math.max(1, tradeReadSnapshotVersionExpiryMinutes))));
+                cacheConfigurations.put("marketDataLastKnownQuotes", defaultConfig.entryTtl(
+                                Duration.ofHours(Math.max(1, marketDataLastKnownExpiryHours))));
 
                 return RedisCacheManager.builder(redisConnectionFactory)
                                 .cacheDefaults(defaultConfig)
                                 .withInitialCacheConfigurations(cacheConfigurations)
                                 .build();
+        }
+
+        static String normalizeKeyPrefix(String rawPrefix) {
+                if (rawPrefix == null) {
+                        return "";
+                }
+                String trimmed = rawPrefix.trim();
+                if (trimmed.isEmpty()) {
+                        return "";
+                }
+                return trimmed.endsWith(":") ? trimmed : trimmed + ":";
         }
 }

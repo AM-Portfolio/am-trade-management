@@ -27,7 +27,9 @@ springdoc:
     path: /swagger-ui.html
     operationsSorter: method
     tagsSorter: alpha
-  packages-to-scan: am.trade.api.controller
+  packages-to-scan:
+    - am.trade.api.controller
+    - am.trade.analytics.controller
 
 # Server configuration
 server:

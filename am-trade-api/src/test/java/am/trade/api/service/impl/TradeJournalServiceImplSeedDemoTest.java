@@ -52,7 +52,6 @@ class TradeJournalServiceImplSeedDemoTest {
     @Test
     void seedDemoEntriesIfEmpty_whenEmpty_createsLogAndTradeDemos() {
         when(journalDemoSeedStateRepository.existsById("demo-user")).thenReturn(false);
-        when(tradeJournalRepository.countByUserId("demo-user")).thenReturn(0L);
         when(tradeJournalRepository.save(any(TradeJournalEntry.class))).thenAnswer(inv -> {
             TradeJournalEntry e = inv.getArgument(0);
             if (e.getId() == null) {

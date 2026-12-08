@@ -1,6 +1,7 @@
 package am.trade.api.service;
 
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.CalendarLatestActivity;
 import am.trade.common.models.TradeSummary;
 import am.trade.models.enums.TradeStatus;
 
@@ -10,11 +11,16 @@ import org.springframework.data.domain.Pageable;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Service interface for trade management operations including calendar-based analytics
  */
 public interface TradeManagementService {
+
+    Optional<CalendarLatestActivity> getLatestCalendarActivity(String portfolioId);
+
+    List<TradeValuation> getOpenTradeValuations(List<String> tradeIds);
     
     /**
      * Get trade details for a specific day grouped by portfolio
@@ -24,6 +30,8 @@ public interface TradeManagementService {
      * @return Map of portfolio IDs to their trade details for the specified day
      */
     Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId);
+
+    Map<String, List<TradeDetails>> getTradeDetailsByDay(LocalDate date, String portfolioId, boolean includeLivePrices);
     
     /**
      * Get trade details for a specific month grouped by portfolio
@@ -34,6 +42,8 @@ public interface TradeManagementService {
      * @return Map of portfolio IDs to their trade details for the specified month
      */
     Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId);
+
+    Map<String, List<TradeDetails>> getTradeDetailsByMonth(int year, int month, String portfolioId, boolean includeLivePrices);
     
     /**
      * Get trade details for a specific quarter grouped by portfolio
@@ -64,6 +74,11 @@ public interface TradeManagementService {
      * @return Map of portfolio IDs to their trade details for the specified date range
      */
     Map<String, List<TradeDetails>> getTradeDetailsByDateRange(LocalDate startDate, LocalDate endDate, String portfolioId);
+
+    default Map<String, List<TradeDetails>> getTradeDetailsByDateRange(LocalDate startDate, LocalDate endDate,
+            String portfolioId, boolean includeLivePrices) {
+        return getTradeDetailsByDateRange(startDate, endDate, portfolioId);
+    }
     
     /**
      * Get paginated trade details for a specific portfolio
@@ -111,6 +126,8 @@ public interface TradeManagementService {
      * @return Page of trade details for the specified portfolio and symbols
      */
     Page<TradeDetails> getTradesBySymbolsPage(String portfolioId, List<String> symbols, Pageable pageable);
+
+    Page<TradeDetails> getTradesBySymbolsPageWithoutLivePrices(String portfolioId, List<String> symbols, Pageable pageable);
     
     /**
      * Get trades based on multiple filter criteria

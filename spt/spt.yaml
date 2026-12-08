@@ -21,7 +21,7 @@ traces:
   - name: configmap
     ref: spt-catalog-am-trade-management
   - name: openapi
-    ref: /v3/api-docs
+    ref: /api-docs
   - name: namespace
     ref: load-testing
 targets:
@@ -29,4 +29,4 @@ targets:
   preprod: "https://am-preprod.asrax.in/trade"
   prod: "https://am.asrax.in/trade"
 openapi:
-  path: /v3/api-docs
+  path: /api-docs
