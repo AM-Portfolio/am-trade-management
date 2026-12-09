@@ -215,12 +215,58 @@ class PortfolioSummaryServiceImplNormalizeTest {
         verify(portfolioService, never()).savePortfolio(any());
     }
 
+    @Test
+    void ownerSummaryExcludesFullyClosedBooksButKeepsThemStoredForAnalysis() {
+        String owner = "test-owner";
+        PortfolioModel openBook = portfolio(owner, "open-book", "open-trade");
+        PortfolioModel closedBook = portfolio(owner, "history-book", "closed-trade");
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(openBook, closedBook));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("open-trade", "closed-trade")))
+                .thenReturn(List.of(
+                        TradeDetails.builder().tradeId("open-trade").status(am.trade.models.enums.TradeStatus.OPEN).build(),
+                        TradeDetails.builder().tradeId("closed-trade").status(am.trade.models.enums.TradeStatus.WIN).build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("open-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+    }
+
+    @Test
+    void ownerSummaryKeepsBooksWhenTradeStatusIsUnknown() {
+        String owner = "test-owner";
+        PortfolioModel book = portfolio(owner, "unknown-status-book", "legacy-trade");
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(book));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("legacy-trade")))
+                .thenReturn(List.of(TradeDetails.builder().tradeId("legacy-trade").build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("unknown-status-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+    }
+
+    @Test
+    void ownerSummaryFindsClosedTradesWhenLegacyPortfolioHasNoTradeIds() {
+        String owner = "test-owner";
+        PortfolioModel legacyBook = PortfolioModel.builder()
+                .ownerId(owner).portfolioId("legacy-history").name("Legacy history").build();
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(legacyBook));
+        when(tradeDetailsService.findByPortfolioIdIn(List.of("legacy-history")))
+                .thenReturn(List.of(TradeDetails.builder()
+                        .tradeId("closed-trade").portfolioId("legacy-history")
+                        .status(am.trade.models.enums.TradeStatus.WIN).build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of(), result);
+    }
+
     private static PortfolioModel portfolio(String owner, String id, String... tradeIds) {
         return PortfolioModel.builder().ownerId(owner).portfolioId(id).name(id).tradeIds(List.of(tradeIds)).build();
     }
 
     private static TradeDetails trade(String id, String cost) {
         return TradeDetails.builder().tradeId(id)
+                .status(am.trade.models.enums.TradeStatus.OPEN)
                 .entryInfo(EntryExitInfo.builder().totalValue(new BigDecimal(cost)).build()).build();
     }
 
