@@ -132,6 +132,7 @@ class PortfolioApiServiceImplDeleteTest {
         service.deletePortfolio(portfolioId, true);
 
         verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
+        verify(amPortfolioDeleteClient, timeout(5000)).deleteBrokerPortfolio(portfolioId, "owner-1");
         verify(tradeApiService).publishBulkPortfolioSyncEvent(
                 eq(portfolioId), eq("Upstox"), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
     }

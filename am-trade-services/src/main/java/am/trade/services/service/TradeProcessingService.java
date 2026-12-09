@@ -50,6 +50,9 @@ public interface TradeProcessingService {
      * Apply delta updates atomically for an updated trade (reversing old contribution)
      */
     void applyTradeUpdateDelta(TradeDetails oldTrade, TradeDetails newTrade, String portfolioId, String userId);
+
+    /** Apply the net counter and P&L changes once for the given OMS sell revision. */
+    void applyOmsSellTradeChanges(String portfolioId, List<TradeDetails> before, List<TradeDetails> after, long revision);
     
     /**
      * Get the current status of an open position

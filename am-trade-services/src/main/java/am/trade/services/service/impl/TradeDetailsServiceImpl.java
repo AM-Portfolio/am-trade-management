@@ -8,12 +8,14 @@ import am.trade.persistence.repository.TradeDetailsRepository;
 import am.trade.services.service.TradeDetailsService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -252,6 +254,38 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         List<TradeDetailsEntity> entities = toEntitiesReusingExistingIds(tradeDetailsList, existingIdByTradeId);
         List<TradeDetailsEntity> savedEntities = tradeDetailsRepository.saveAll(entities);
         return savedEntities.stream().map(tradeDetailsMapper::toTradeDetails).collect(Collectors.toList());
+    }
+
+    @Override
+    public void saveOmsSellTrades(List<TradeDetails> before, List<TradeDetails> after, long revision) {
+        var existingIds = before.stream().map(TradeDetails::getTradeId).collect(Collectors.toSet());
+        for (TradeDetails trade : after) {
+            if (existingIds.contains(trade.getTradeId())) {
+                // A delayed retry of an older sell cannot restore the lot's old balance.
+                var criteria = Criteria.where("tradeId").is(trade.getTradeId());
+                criteria.orOperator(Criteria.where("omsSellRevision").exists(false),
+                        Criteria.where("omsSellRevision").lt(revision));
+                mongoTemplate.updateFirst(Query.query(criteria),
+                        new Update()
+                                .set("entryInfo", trade.getEntryInfo())
+                                .set("exitInfo", trade.getExitInfo())
+                                .set("metrics", trade.getMetrics())
+                                .set("status", trade.getStatus())
+                                .set("omsSellRevision", revision), TradeDetailsEntity.class);
+            } else {
+                // New realized slices have stable IDs from the saved plan.
+                TradeDetailsEntity entity = tradeDetailsMapper.toTradeEntity(trade);
+                entity.setId(trade.getTradeId());
+                entity.setOmsSellRevision(revision);
+                try {
+                    tradeDetailsRepository.insert(entity);
+                } catch (DuplicateKeyException duplicate) {
+                    if (!tradeDetailsRepository.existsById(entity.getId())) {
+                        throw duplicate;
+                    }
+                }
+            }
+        }
     }
 
     private Map<String, String> resolveExistingIdsByTradeId(List<TradeDetails> tradeDetailsList) {

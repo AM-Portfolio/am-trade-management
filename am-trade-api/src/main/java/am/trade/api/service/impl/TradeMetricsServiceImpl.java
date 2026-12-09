@@ -11,7 +11,10 @@ import am.trade.api.service.TradeMetricsService;
 import am.trade.common.models.*;
 import am.trade.common.util.HoldingStyleClassifier;
 import am.trade.dashboard.service.metrics.*;
+import am.trade.models.enums.TradeStatus;
 import am.trade.services.service.TradeDetailsService;
+import am.trade.services.service.impl.TradeProcessingServiceImpl;
+import com.am.security.context.UserContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -20,6 +23,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
@@ -32,6 +36,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @Slf4j
 public class TradeMetricsServiceImpl implements TradeMetricsService {
+
+    private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
 
     private final TradeDetailsService tradeDetailsService;
     private final PerformanceMetricsService performanceMetricsService;
@@ -67,7 +73,7 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
             endDateTime = filterRequest.getDateRange().getEndDate().atTime(LocalTime.MAX);
         } else {
             // Default to last 30 days if no date range or time period provided
-            LocalDate today = LocalDate.now();
+            LocalDate today = LocalDate.now(MARKET_ZONE);
             startDateTime = today.minusDays(30).atStartOfDay();
             endDateTime = today.atTime(LocalTime.MAX);
             
@@ -78,14 +84,14 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
             filterRequest.setDateRange(defaultDateRange);
         }
         
-        // Fetch trades based on filter criteria
-        List<TradeDetails> trades = fetchTradesByFilters(filterRequest, startDateTime, endDateTime);
+        // Fetch trades based on filter criteria (realized/closed trades only unless OPEN explicitly requested)
+        FetchedTradeScope scope = fetchTradesByFilters(filterRequest, startDateTime, endDateTime);
         
         // Apply additional filters that can't be done at the database level
-        trades = applyAdditionalFilters(trades, filterRequest);
+        List<TradeDetails> trades = applyAdditionalFilters(scope.trades(), filterRequest);
         
         // Build the response with requested metrics
-        return buildMetricsResponse(trades, filterRequest);
+        return buildMetricsResponse(trades, filterRequest, scope.excludedOpenTradesCount());
     }
 
     @Override
@@ -163,13 +169,24 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
         }
         LocalDate firstBucketStart = intervals.get(0).getKey();
         LocalDate lastBucketEnd = intervals.get(intervals.size() - 1).getValue();
-        NavigableMap<LocalDate, List<TradeDetails>> datedTrades = tradeDetailsService
-                .findByPortfolioIdInAndEntryInfoTimestampBetween(
-                        portfolioIds, firstBucketStart.atStartOfDay(), lastBucketEnd.atTime(LocalTime.MAX))
-                .stream()
-                .filter(trade -> trade.getTradeDate() != null)
-                .collect(Collectors.groupingBy(TradeDetails::getTradeDate, TreeMap::new, Collectors.toList()));
-        List<TradeDetails> undatedTrades = findUndatedTrades(portfolioIds);
+        String currentUserId = UserContext.getUserId();
+        List<TradeDetails> allPortfolioTrades = tradeDetailsService.findByPortfolioIdIn(portfolioIds);
+        NavigableMap<LocalDate, List<TradeDetails>> realizedTradesByDate = (allPortfolioTrades == null
+                ? List.<TradeDetails>of()
+                : allPortfolioTrades).stream()
+                .filter(t -> currentUserId == null || currentUserId.isBlank() || currentUserId.equals(t.getUserId()))
+                .filter(TradeDetails::isClosedRealizedTrade)
+                .map(TradeProcessingServiceImpl::populateRealizedTradeMetrics)
+                .filter(t -> {
+                    LocalDate realizedDate = realizedDateOf(t);
+                    return realizedDate != null
+                            && !realizedDate.isBefore(firstBucketStart)
+                            && !realizedDate.isAfter(lastBucketEnd);
+                })
+                .collect(Collectors.groupingBy(
+                        TradeMetricsServiceImpl::realizedDateOf,
+                        TreeMap::new,
+                        Collectors.toList()));
         
         // Calculate metrics for each interval
         Map<String, List<MetricsResponse>> trends = new LinkedHashMap<>();
@@ -185,9 +202,9 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
                     .build();
             
             List<TradeDetails> intervalTrades = new ArrayList<>();
-            datedTrades.subMap(intervalStart, true, intervalEnd, true).values().forEach(intervalTrades::addAll);
-            appendUndatedTrades(intervalTrades, undatedTrades);
-            MetricsResponse intervalMetrics = buildMetricsResponse(applyAdditionalFilters(intervalTrades, filterRequest), filterRequest);
+            realizedTradesByDate.subMap(intervalStart, true, intervalEnd, true).values().forEach(intervalTrades::addAll);
+            MetricsResponse intervalMetrics = buildMetricsResponse(
+                    applyAdditionalFilters(intervalTrades, filterRequest), filterRequest, 0);
             
             // Format the interval label based on interval type
             String intervalLabel = formatIntervalLabel(intervalStart, intervalEnd, interval);
@@ -208,7 +225,7 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
      * @return DateRangeFilter with calculated start and end dates
      */
     private DateRangeFilter calculateDateRangeFromTimePeriod(TimePeriodFilter timePeriod) {
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(MARKET_ZONE);
         LocalDate startDate;
         LocalDate endDate = today; // Default end date is today for most periods
         
@@ -340,44 +357,65 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
         }
     }
     
-    private List<TradeDetails> fetchTradesByFilters(MetricsFilterRequest filterRequest, LocalDateTime startDateTime,
+    private record FetchedTradeScope(List<TradeDetails> trades, int excludedOpenTradesCount) {}
+
+    private FetchedTradeScope fetchTradesByFilters(
+            MetricsFilterRequest filterRequest,
+            LocalDateTime startDateTime,
             LocalDateTime endDateTime) {
-        
-        // Basic query by portfolio IDs and date range - already returns domain models
-        List<TradeDetails> trades = new ArrayList<>(
-                tradeDetailsService.findByPortfolioIdInAndEntryInfoTimestampBetween(
-                        filterRequest.getPortfolioIds(), startDateTime, endDateTime));
 
-        // Mongo `$gte/$lte` on entryInfo.timestamp excludes documents where timestamp is null.
-        // Broker "Imported Holding" rows often lack an entry timestamp, which emptied Analysis
-        // (totalTradesCount=0) even though Holdings still listed the same positions.
-        // Include those rows; session bucketing already tracks skippedMissingEntryCount.
-        appendUndatedTrades(trades, findUndatedTrades(filterRequest.getPortfolioIds()));
-        return trades;
-    }
-
-    private List<TradeDetails> findUndatedTrades(List<String> portfolioIds) {
-        List<TradeDetails> trades = tradeDetailsService.findByPortfolioIdIn(portfolioIds);
-        return trades == null ? List.of() : trades.stream()
-                .filter(trade -> trade.getTradeDate() == null)
-                .toList();
-    }
-
-    private void appendUndatedTrades(List<TradeDetails> trades, List<TradeDetails> undatedTrades) {
-        if (undatedTrades.isEmpty()) {
-            return;
+        List<TradeDetails> allPortfolioTrades = tradeDetailsService.findByPortfolioIdIn(filterRequest.getPortfolioIds());
+        if (allPortfolioTrades == null || allPortfolioTrades.isEmpty()) {
+            return new FetchedTradeScope(new ArrayList<>(), 0);
         }
-        Set<String> seenIds = trades.stream()
-                .map(TradeDetails::getTradeId)
-                .filter(Objects::nonNull)
-                .collect(Collectors.toCollection(HashSet::new));
 
-        for (TradeDetails trade : undatedTrades) {
-            String tradeId = trade.getTradeId();
-            if (tradeId == null || seenIds.add(tradeId)) {
-                trades.add(trade);
+        String currentUserId = UserContext.getUserId();
+        boolean includeOpenExplicitly = filterRequest.getTradeCharacteristics() != null
+                && filterRequest.getTradeCharacteristics().getStatuses() != null
+                && filterRequest.getTradeCharacteristics().getStatuses().stream()
+                        .anyMatch(s -> TradeStatus.OPEN.name().equalsIgnoreCase(s));
+
+        int excludedOpenCount = 0;
+        List<TradeDetails> eligible = new ArrayList<>();
+        for (TradeDetails trade : allPortfolioTrades) {
+            if (trade == null) {
+                continue;
             }
+            if (currentUserId != null && !currentUserId.isBlank() && !currentUserId.equals(trade.getUserId())) {
+                continue;
+            }
+
+            if (!trade.isClosedRealizedTrade()) {
+                excludedOpenCount++;
+                if (!includeOpenExplicitly) {
+                    continue;
+                }
+            } else {
+                TradeProcessingServiceImpl.populateRealizedTradeMetrics(trade);
+            }
+
+            LocalDateTime effectiveTs = realizedOrEntryTimestamp(trade);
+            if (effectiveTs == null || effectiveTs.isBefore(startDateTime) || effectiveTs.isAfter(endDateTime)) {
+                continue;
+            }
+            eligible.add(trade);
         }
+        return new FetchedTradeScope(eligible, excludedOpenCount);
+    }
+
+    private static LocalDateTime realizedOrEntryTimestamp(TradeDetails trade) {
+        if (trade == null) {
+            return null;
+        }
+        if (trade.getExitInfo() != null && trade.getExitInfo().getTimestamp() != null) {
+            return trade.getExitInfo().getTimestamp();
+        }
+        return trade.getEntryInfo() != null ? trade.getEntryInfo().getTimestamp() : null;
+    }
+
+    private static LocalDate realizedDateOf(TradeDetails trade) {
+        LocalDateTime ts = realizedOrEntryTimestamp(trade);
+        return ts != null ? ts.toLocalDate() : null;
     }
     
     private List<TradeDetails> applyAdditionalFilters(List<TradeDetails> trades, MetricsFilterRequest filterRequest) {
@@ -519,14 +557,17 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
                 filterRequest.getTradeCharacteristics().getMaxHoldingTimeHours() != null) {
                 trades = trades.stream()
                         .filter(trade -> {
-                            if (trade.getEntryInfo() == null || trade.getEntryInfo().getTimestamp() == null) {
+                            if (trade.getEntryInfo() == null || trade.getEntryInfo().getTimestamp() == null
+                                    || trade.getExitInfo() == null || trade.getExitInfo().getTimestamp() == null) {
                                 return false;
                             }
-                            
-                            LocalDateTime exitTime = (trade.getExitInfo() != null && trade.getExitInfo().getTimestamp() != null) ? 
-                                    trade.getExitInfo().getTimestamp() : LocalDateTime.now();
-                            
-                            long holdingHours = ChronoUnit.HOURS.between(trade.getEntryInfo().getTimestamp(), exitTime);
+
+                            long holdingHours = ChronoUnit.HOURS.between(
+                                    trade.getEntryInfo().getTimestamp(),
+                                    trade.getExitInfo().getTimestamp());
+                            if (holdingHours < 0) {
+                                return false;
+                            }
                             
                             boolean meetsMinHours = filterRequest.getTradeCharacteristics().getMinHoldingTimeHours() == null || 
                                     holdingHours >= filterRequest.getTradeCharacteristics().getMinHoldingTimeHours();
@@ -598,7 +639,10 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
     }
 
     
-    private MetricsResponse buildMetricsResponse(List<TradeDetails> trades, MetricsFilterRequest filterRequest) {
+    private MetricsResponse buildMetricsResponse(
+            List<TradeDetails> trades,
+            MetricsFilterRequest filterRequest,
+            int excludedOpenTradesCount) {
         MetricsResponse response = new MetricsResponse();
         response.setPortfolioIds(filterRequest.getPortfolioIds());
         
@@ -617,8 +661,10 @@ public class TradeMetricsServiceImpl implements TradeMetricsService {
         
         // Initialize metadata
         Map<String, Object> metadata = new HashMap<>();
-        metadata.put("generatedAt", LocalDateTime.now());
+        metadata.put("generatedAt", LocalDateTime.now(MARKET_ZONE));
         metadata.put("appliedFilters", filterRequest);
+        metadata.put("excludedOpenTradesCount", excludedOpenTradesCount);
+        metadata.put("realizedOnly", true);
         response.setMetadata(metadata);
         
         // Calculate requested metrics

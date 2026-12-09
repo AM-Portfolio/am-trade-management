@@ -3,6 +3,7 @@ package am.trade.api.service.impl;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.Month;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
@@ -20,7 +21,9 @@ import am.trade.common.models.PeriodProfitLossData;
 import am.trade.common.models.ProfitLossHeatmapData;
 import am.trade.common.models.TradeDetails;
 import am.trade.api.service.ProfitLossHeatmapService;
-import am.trade.api.service.TradeManagementService;
+import am.trade.services.service.TradeDetailsService;
+import com.am.security.context.UserContext;
+import am.trade.services.service.impl.TradeProcessingServiceImpl;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.cache.annotation.Cacheable;
@@ -29,10 +32,10 @@ import org.springframework.cache.annotation.Cacheable;
 @Slf4j
 public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
 
-    private final TradeManagementService tradeManagementService;
+    private final TradeDetailsService tradeDetailsService;
     
-    public ProfitLossHeatmapServiceImpl(TradeManagementService tradeManagementService) {
-        this.tradeManagementService = tradeManagementService;
+    public ProfitLossHeatmapServiceImpl(TradeDetailsService tradeDetailsService) {
+        this.tradeDetailsService = tradeDetailsService;
     }
     
     @Override
@@ -40,14 +43,17 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
     public ProfitLossHeatmapData getYearlyHeatmap(String portfolioId, boolean includeTradeDetails) {
         log.info("Generating yearly profit/loss heatmap for portfolio: {}", portfolioId);
         
-        // Get all trades for the portfolio
-        List<TradeDetails> allTrades = tradeManagementService.getAllTradesByTradePortfolioId(portfolioId);
+        // Get all trades for the portfolio (closed realized trades only for P&L heatmap)
+        List<TradeDetails> allTrades = tradeDetailsService.findModelsByUserIdAndPortfolioId(UserContext.getUserIdOrThrow(), portfolioId).stream()
+                .filter(TradeDetails::isClosedRealizedTrade)
+                .map(TradeProcessingServiceImpl::populateRealizedTradeMetrics)
+                .collect(Collectors.toList());
         
-        // Group trades by year
+        // Group trades by realized exit year (fallback entry)
         Map<Integer, List<TradeDetails>> tradesByYear = allTrades.stream()
-                .filter(trade -> trade.getEntryInfo() != null && trade.getEntryInfo().getTimestamp() != null)
+                .filter(trade -> realizedTimestamp(trade) != null)
                 .collect(Collectors.groupingBy(
-                        trade -> trade.getEntryInfo().getTimestamp().getYear()
+                        trade -> realizedTimestamp(trade).getYear()
                 ));
         
         // Calculate detailed profit/loss data for each year
@@ -79,11 +85,11 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         
         if (includeTradeDetails) {
             winningTrades = allTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.WIN)
+                    .filter(ProfitLossHeatmapServiceImpl::isWinningTrade)
                     .collect(Collectors.toList());
                     
             losingTrades = allTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.LOSS)
+                    .filter(ProfitLossHeatmapServiceImpl::isLosingTrade)
                     .collect(Collectors.toList());
         }
         
@@ -109,14 +115,14 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         LocalDate startDate = LocalDate.of(financialYear, Month.APRIL, 1);
         LocalDate endDate = LocalDate.of(financialYear + 1, Month.MARCH, 31);
         
-        // Get trades for the financial year
-        List<TradeDetails> fyTrades = tradeManagementService.getTradesByDateRange(portfolioId, startDate, endDate);
+        // Get closed realized trades exiting inside the financial year
+        List<TradeDetails> fyTrades = closedTradesInRealizedRange(portfolioId, startDate, endDate);
         
-        // Group trades by month
+        // Group trades by realized exit month (fallback entry)
         Map<YearMonth, List<TradeDetails>> tradesByMonth = fyTrades.stream()
-                .filter(trade -> trade.getEntryInfo() != null && trade.getEntryInfo().getTimestamp() != null)
+                .filter(trade -> realizedTimestamp(trade) != null)
                 .collect(Collectors.groupingBy(
-                        trade -> YearMonth.from(trade.getEntryInfo().getTimestamp())
+                        trade -> YearMonth.from(realizedTimestamp(trade))
                 ));
         
         // Calculate detailed profit/loss data for each month
@@ -151,11 +157,11 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         
         if (includeTradeDetails) {
             winningTrades = fyTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.WIN)
+                    .filter(ProfitLossHeatmapServiceImpl::isWinningTrade)
                     .collect(Collectors.toList());
                     
             losingTrades = fyTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.LOSS)
+                    .filter(ProfitLossHeatmapServiceImpl::isLosingTrade)
                     .collect(Collectors.toList());
         }
         
@@ -185,14 +191,14 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         LocalDate startDate = LocalDate.of(year, month, 1);
         LocalDate endDate = startDate.plusMonths(1).minusDays(1);
         
-        // Get trades for the month
-        List<TradeDetails> monthlyTrades = tradeManagementService.getTradesByDateRange(portfolioId, startDate, endDate);
+        // Get closed realized trades exiting inside the month
+        List<TradeDetails> monthlyTrades = closedTradesInRealizedRange(portfolioId, startDate, endDate);
         
-        // Group trades by day
+        // Group trades by realized exit date (fallback entry)
         Map<LocalDate, List<TradeDetails>> tradesByDay = monthlyTrades.stream()
-                .filter(trade -> trade.getEntryInfo() != null && trade.getEntryInfo().getTimestamp() != null)
+                .filter(trade -> realizedTimestamp(trade) != null)
                 .collect(Collectors.groupingBy(
-                        trade -> trade.getEntryInfo().getTimestamp().toLocalDate()
+                        trade -> realizedTimestamp(trade).toLocalDate()
                 ));
         
         // Calculate detailed profit/loss data for each day
@@ -227,11 +233,11 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         
         if (includeTradeDetails) {
             winningTrades = monthlyTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.WIN)
+                    .filter(ProfitLossHeatmapServiceImpl::isWinningTrade)
                     .collect(Collectors.toList());
                     
             losingTrades = monthlyTrades.stream()
-                    .filter(trade -> trade.getStatus() == TradeStatus.LOSS)
+                    .filter(ProfitLossHeatmapServiceImpl::isLosingTrade)
                     .collect(Collectors.toList());
         }
         
@@ -248,6 +254,30 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
                 .build();
     }
     
+    private List<TradeDetails> closedTradesInRealizedRange(
+            String portfolioId, LocalDate startDate, LocalDate endDate) {
+        LocalDateTime startDateTime = startDate.atStartOfDay();
+        LocalDateTime endDateTime = endDate.plusDays(1).atStartOfDay().minusNanos(1);
+        return tradeDetailsService.findModelsByUserIdAndPortfolioId(UserContext.getUserIdOrThrow(), portfolioId).stream()
+                .filter(TradeDetails::isClosedRealizedTrade)
+                .map(TradeProcessingServiceImpl::populateRealizedTradeMetrics)
+                .filter(trade -> {
+                    LocalDateTime ts = realizedTimestamp(trade);
+                    return ts != null && !ts.isBefore(startDateTime) && !ts.isAfter(endDateTime);
+                })
+                .collect(Collectors.toList());
+    }
+
+    private static LocalDateTime realizedTimestamp(TradeDetails trade) {
+        if (trade == null) {
+            return null;
+        }
+        if (trade.getExitInfo() != null && trade.getExitInfo().getTimestamp() != null) {
+            return trade.getExitInfo().getTimestamp();
+        }
+        return trade.getEntryInfo() != null ? trade.getEntryInfo().getTimestamp() : null;
+    }
+
     /**
      * Calculate total profit/loss for a list of trades
      */
@@ -258,13 +288,26 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
     
-    /**
-     * Count trades with a specific status
-     */
-    private int countTradesByStatus(List<TradeDetails> trades, TradeStatus status) {
-        return (int) trades.stream()
-                .filter(trade -> trade.getStatus() == status)
-                .count();
+    private int countWinningTrades(List<TradeDetails> trades) {
+        return (int) trades.stream().filter(ProfitLossHeatmapServiceImpl::isWinningTrade).count();
+    }
+
+    private int countLosingTrades(List<TradeDetails> trades) {
+        return (int) trades.stream().filter(ProfitLossHeatmapServiceImpl::isLosingTrade).count();
+    }
+
+    private static boolean isWinningTrade(TradeDetails trade) {
+        if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
+            return trade.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO) > 0;
+        }
+        return trade.getStatus() == TradeStatus.WIN;
+    }
+
+    private static boolean isLosingTrade(TradeDetails trade) {
+        if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
+            return trade.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO) < 0;
+        }
+        return trade.getStatus() == TradeStatus.LOSS;
     }
     
     /**
@@ -289,19 +332,19 @@ public class ProfitLossHeatmapServiceImpl implements ProfitLossHeatmapService {
         BigDecimal profitLoss = calculateTotalProfitLoss(trades);
         
         // Count wins and losses
-        int winCount = countTradesByStatus(trades, TradeStatus.WIN);
-        int lossCount = countTradesByStatus(trades, TradeStatus.LOSS);
+        int winCount = countWinningTrades(trades);
+        int lossCount = countLosingTrades(trades);
         
         // Calculate win rate
         BigDecimal winRate = calculateWinRate(winCount, lossCount);
         
         // Get winning and losing trades
         List<TradeDetails> winningTrades = trades.stream()
-                .filter(trade -> trade.getStatus() == TradeStatus.WIN)
+                .filter(ProfitLossHeatmapServiceImpl::isWinningTrade)
                 .collect(Collectors.toList());
                 
         List<TradeDetails> losingTrades = trades.stream()
-                .filter(trade -> trade.getStatus() == TradeStatus.LOSS)
+                .filter(ProfitLossHeatmapServiceImpl::isLosingTrade)
                 .collect(Collectors.toList());
         
         // Calculate average win and loss amounts

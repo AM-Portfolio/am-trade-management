@@ -229,6 +229,26 @@ public class TradeDetails {
     public boolean isProfitable() {
         return calculateProfitLossPerUnit().compareTo(BigDecimal.ZERO) > 0;
     }
+
+    /**
+     * Authoritative check for a trade with a valid realized exit (either fully
+     * closed or partially exited with exit timestamp, positive exit price, and
+     * positive exited quantity) suitable for performance, timing, risk, and
+     * distribution analysis. Completely unsold/open positions return false.
+     */
+    @JsonIgnore
+    public boolean isClosedRealizedTrade() {
+        if (status == null) {
+            return false;
+        }
+        if (exitInfo == null || exitInfo.getTimestamp() == null) {
+            return false;
+        }
+        if (exitInfo.getPrice() == null || exitInfo.getPrice().compareTo(BigDecimal.ZERO) <= 0) {
+            return false;
+        }
+        return exitInfo.getQuantity() != null && exitInfo.getQuantity() > 0;
+    }
 }
 
 

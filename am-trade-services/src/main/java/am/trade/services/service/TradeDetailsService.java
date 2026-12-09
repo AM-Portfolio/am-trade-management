@@ -75,6 +75,8 @@ public interface TradeDetailsService {
      */
     List<TradeDetails> saveAllTradeDetails(List<TradeDetails> tradeDetailsList);
 
+    void saveOmsSellTrades(List<TradeDetails> before, List<TradeDetails> after, long revision);
+
     Page<TradeDetails> findByFilters(
             String userId,
             List<String> portfolioIds,
