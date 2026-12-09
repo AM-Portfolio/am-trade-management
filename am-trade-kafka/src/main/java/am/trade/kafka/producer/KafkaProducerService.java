@@ -62,6 +62,11 @@ public class KafkaProducerService implements TradeHoldingEventPublisher {
     }
 
 
+    @Override
+    public void publishHoldingUpdateAndWait(PortfolioSyncEvent event) {
+        kafkaTemplate.send(holdingUpdateTopic, event.getId(), event).join();
+    }
+
     private void sendToKafka(PortfolioSyncEvent event) {
         log.info("Sending holding update event for userId: {}, equities count: {}", 
                  event.getUserId(), event.getEquities() != null ? event.getEquities().size() : 0);
