@@ -24,6 +24,8 @@ public interface TradeDetailsService {
     void deleteByTradeId(String tradeId);
 
     void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds);
+
+    void unassignPortfolioTrades(String portfolioId);
     
     void deleteByPortfolioId(String portfolioId);
     

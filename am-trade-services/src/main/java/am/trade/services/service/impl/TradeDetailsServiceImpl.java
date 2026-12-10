@@ -78,6 +78,14 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
     }
 
     @Override
+    public void unassignPortfolioTrades(String portfolioId) {
+        mongoTemplate.updateMulti(
+                Query.query(Criteria.where("portfolioId").is(portfolioId)),
+                new org.springframework.data.mongodb.core.query.Update().unset("portfolioId"),
+                TradeDetailsEntity.class);
+    }
+
+    @Override
     @org.springframework.transaction.annotation.Transactional
     public void deleteByPortfolioId(String portfolioId) {
         log.debug("Deleting all trade details for portfolio ID: {}", portfolioId);

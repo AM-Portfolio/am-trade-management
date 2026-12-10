@@ -386,6 +386,7 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
         BigDecimal totalProfit = BigDecimal.ZERO;
         BigDecimal totalLoss = BigDecimal.ZERO;
         BigDecimal totalValue = BigDecimal.ZERO;
+        BigDecimal totalTradeCapital = BigDecimal.ZERO;
         
         // Process each trade to calculate portfolio metrics
         for (TradeDetails trade : tradeDetails) {
@@ -412,7 +413,11 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             }
             
             // Position value: prefer cost basis; when unknown (email demat) use live or import mark.
-            totalValue = totalValue.add(resolvePositionMarketOrCostValue(trade));
+            BigDecimal positionValue = resolvePositionMarketOrCostValue(trade);
+            totalTradeCapital = totalTradeCapital.add(positionValue);
+            if (trade.getStatus() == TradeStatus.OPEN) {
+                totalValue = totalValue.add(positionValue);
+            }
         }
         
         // Calculate win rate and loss rate
@@ -439,8 +444,8 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
         BigDecimal netProfitLoss = totalProfit.subtract(totalLoss);
         
         // Calculate net profit/loss percentage
-        BigDecimal netProfitLossPercentage = totalValue.compareTo(BigDecimal.ZERO) > 0
-                ? netProfitLoss.divide(totalValue, DECIMAL_SCALE, ROUNDING_MODE).multiply(BigDecimal.valueOf(100))
+        BigDecimal netProfitLossPercentage = totalTradeCapital.signum() > 0
+                ? netProfitLoss.divide(totalTradeCapital, DECIMAL_SCALE, ROUNDING_MODE).multiply(BigDecimal.valueOf(100))
                 : BigDecimal.ZERO;
         
         // Calculate expectancy

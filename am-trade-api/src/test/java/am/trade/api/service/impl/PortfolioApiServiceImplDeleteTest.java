@@ -64,8 +64,23 @@ class PortfolioApiServiceImplDeleteTest {
     }
 
     @Test
+    void deletingLegacyPortfolioWithoutTradesUnassignsItsHistory() {
+        String portfolioId = "Imported history";
+        when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(
+                Optional.of(PortfolioModel.builder().portfolioId(portfolioId)
+                        .name(portfolioId).ownerId("owner-1").build()));
+
+        service.deletePortfolio(portfolioId, false);
+
+        verify(tradeDetailsService).unassignPortfolioTrades(portfolioId);
+        verify(tradeDetailsService, never()).deletePortfolioTradeSnapshot(anyString(), anyList());
+        verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
+        verify(amPortfolioDeleteClient, never()).deleteBrokerPortfolio(anyString(), anyString());
+    }
+
+    @Test
     void deletePortfolio_missingInTrade_syncDeletesOnAmPortfolio() {
-        String portfolioId = "any-broker-portfolio-uuid";
+        String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.empty());
         when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1")).thenReturn(true);
 
@@ -79,7 +94,7 @@ class PortfolioApiServiceImplDeleteTest {
 
     @Test
     void deletePortfolio_missingInTrade_syncFailureMapsToServiceUnavailable() {
-        String portfolioId = "any-broker-portfolio-uuid";
+        String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.empty());
         when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1"))
                 .thenThrow(new IllegalStateException("am-portfolio unreachable"));
@@ -94,7 +109,7 @@ class PortfolioApiServiceImplDeleteTest {
 
     @Test
     void deletePortfolio_presentInTrade_deletesLocalAndPublishesKafka() {
-        String portfolioId = "upstox-id";
+        String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         PortfolioModel existing = PortfolioModel.builder()
                 .portfolioId(portfolioId)
                 .name("Upstox")
@@ -118,7 +133,7 @@ class PortfolioApiServiceImplDeleteTest {
 
     @Test
     void deletePortfolio_presentInTrade_localDeleteSucceedsEvenIfAmPortfolioSyncFails() {
-        String portfolioId = "upstox-id";
+        String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         PortfolioModel existing = PortfolioModel.builder()
                 .portfolioId(portfolioId)
                 .name("Upstox")

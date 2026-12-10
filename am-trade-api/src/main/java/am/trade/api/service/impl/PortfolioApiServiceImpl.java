@@ -145,10 +145,14 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
     public void deletePortfolio(String portfolioId, boolean deleteTrades) {
         String userId = UserContext.getUserIdOrThrow();
         log.info("Deleting portfolio: {} for user: {}. deleteTrades: {}", portfolioId, userId, deleteTrades);
+        boolean brokerId = isBrokerPortfolioId(portfolioId);
 
         java.util.Optional<PortfolioModel> existingPortfolioOpt = portfolioPersistenceService.findByPortfolioId(portfolioId);
 
         if (existingPortfolioOpt.isEmpty()) {
+            if (!brokerId) {
+                throw new TradeException("Portfolio not found", HttpStatus.NOT_FOUND);
+            }
             log.warn("Portfolio {} not found in local trade DB. Sync-deleting on am-portfolio (not Kafka-only).",
                     portfolioId);
             // Portfolio-only book: am-portfolio is the only source of truth. Failure must not
@@ -190,6 +194,9 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
                         portfolioId, trades.stream().map(TradeDetails::getTradeId).toList());
                 TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
             });
+        } else {
+            timeDeleteStage("local_trade_unassign", () ->
+                    tradeDetailsService.unassignPortfolioTrades(portfolioId));
         }
         timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
                 portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO"));
@@ -197,6 +204,10 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
         TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
+
+        if (!brokerId) {
+            return;
+        }
 
         // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts
         // when Kafka fan-out is slow/missed. 404 is treated as success by the client.
@@ -210,6 +221,14 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             log.warn("Remote portfolio delete queue full; Kafka sync remains available portfolioId={}", portfolioId);
+        }
+    }
+
+    private static boolean isBrokerPortfolioId(String portfolioId) {
+        try {
+            return UUID.fromString(portfolioId).toString().equalsIgnoreCase(portfolioId);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 

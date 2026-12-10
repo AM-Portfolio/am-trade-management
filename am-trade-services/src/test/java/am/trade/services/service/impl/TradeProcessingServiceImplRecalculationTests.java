@@ -91,6 +91,8 @@ class TradeProcessingServiceImplRecalculationTests {
 
         assertNotNull(validClosed.getMetrics());
         assertEquals(0, new BigDecimal("250").compareTo(validClosed.getMetrics().getProfitLoss()));
+        assertEquals(0, BigDecimal.ZERO.compareTo(existing.getMetrics().getTotalValue()));
+        assertEquals(0, new BigDecimal("250").compareTo(existing.getMetrics().getNetProfitLoss()));
         verify(tradeDetailsService).saveAllTradeDetails(List.of(validClosed));
     }
 
