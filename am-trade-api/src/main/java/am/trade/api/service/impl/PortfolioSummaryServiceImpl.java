@@ -239,36 +239,26 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
 
         // Unknown-cost demat books often persist metrics.totalValue=0; refresh from
         // trade live/import marks so portfolio cards match holdings market value.
-        Map<String, TradeDetails> tradesById = refreshTotalValuesFromTrades(portfolios);
+        refreshTotalValuesFromTrades(portfolios);
         Map<String, List<TradeDetails>> tradesByPortfolioId = loadTradesForPortfoliosWithoutTradeIds(portfolios);
 
-        // A fully sold/imported historical book remains available from Analysis
-        // by portfolio ID, but does not represent a current portfolio holding.
-        // Keep portfolios without trade IDs (broker books are populated by the
-        // portfolio service) and retain books if trade lookup failed.
-        portfolios = retainPortfoliosWithOpenPositions(portfolios, tradesById, tradesByPortfolioId);
+        // Legacy books may have no tradeIds list. Their trade history still belongs
+        // in Analysis, while their current value is zero when every trade is closed.
+        refreshLegacyPortfolioValues(portfolios, tradesByPortfolioId);
 
         return portfolios;
     }
 
-    List<PortfolioModel> retainPortfoliosWithOpenPositions(List<PortfolioModel> portfolios,
-                                                            Map<String, TradeDetails> tradesById,
-                                                            Map<String, List<TradeDetails>> tradesByPortfolioId) {
-        if (portfolios == null || portfolios.isEmpty()) return List.of();
-        if (tradesById == null) return portfolios;
-        return portfolios.stream().filter(p -> {
-            List<String> tradeIds = p.getTradeIds();
-            if (tradeIds == null || tradeIds.isEmpty()) {
-                List<TradeDetails> legacyTrades = tradesByPortfolioId.get(p.getPortfolioId());
-                // Older portfolios may have trades but a missing/stale tradeIds list.
-                // A failed/empty fallback lookup keeps the shell visible.
-                return legacyTrades == null || legacyTrades.isEmpty()
-                        || legacyTrades.stream().anyMatch(PortfolioSummaryServiceImpl::isOpenOrUnknown);
-            }
-            // Unknown IDs fail open so partial/missing reads never hide a live book.
-            return tradeIds.stream().anyMatch(id -> !tradesById.containsKey(id)
-                    || isOpenOrUnknown(tradesById.get(id)));
-        }).toList();
+    private void refreshLegacyPortfolioValues(List<PortfolioModel> portfolios,
+                                               Map<String, List<TradeDetails>> tradesByPortfolioId) {
+        for (PortfolioModel portfolio : portfolios) {
+            if (portfolio.getTradeIds() != null && !portfolio.getTradeIds().isEmpty()) continue;
+            List<TradeDetails> legacyTrades = tradesByPortfolioId.get(portfolio.getPortfolioId());
+            if (legacyTrades == null || legacyTrades.isEmpty()
+                    || legacyTrades.stream().anyMatch(PortfolioSummaryServiceImpl::isOpenOrUnknown)) continue;
+            setOpenPositions(portfolio, 0);
+            applyRefreshedTotalValue(portfolio, BigDecimal.ZERO);
+        }
     }
 
     private static boolean isOpenOrUnknown(TradeDetails trade) {
@@ -299,7 +289,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         }
     }
 
-    private Map<String, TradeDetails> refreshTotalValuesFromTrades(List<PortfolioModel> portfolios) {
+    private void refreshTotalValuesFromTrades(List<PortfolioModel> portfolios) {
         List<String> ids = portfolios.stream()
                 .map(PortfolioModel::getTradeIds)
                 .filter(Objects::nonNull)
@@ -316,8 +306,10 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
                 for (TradeDetails trade : tradeDetailsService.findModelsByTradeIds(batch)) {
                     if (trade == null || trade.getTradeId() == null) continue;
                     tradesById.put(trade.getTradeId(), trade);
-                    values.merge(trade.getTradeId(),
-                            TradeProcessingServiceImpl.resolvePositionMarketOrCostValue(trade), BigDecimal::add);
+                    if (trade.getStatus() == am.trade.models.enums.TradeStatus.OPEN) {
+                        values.merge(trade.getTradeId(),
+                                TradeProcessingServiceImpl.resolvePositionMarketOrCostValue(trade), BigDecimal::add);
+                    }
                 }
             } catch (Exception e) {
                 unavailableIds.addAll(batch);
@@ -327,20 +319,27 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         for (PortfolioModel portfolio : portfolios) {
             List<String> tradeIds = portfolio.getTradeIds();
             // A failed chunk leaves the ledger fallback intact for every affected portfolio.
-            if (tradeIds != null && tradeIds.stream().noneMatch(unavailableIds::contains)) {
+            if (tradeIds != null && !tradeIds.isEmpty() && tradeIds.stream().noneMatch(unavailableIds::contains)
+                    && tradeIds.stream().allMatch(id -> tradesById.containsKey(id)
+                            && tradesById.get(id).getStatus() != null)) {
                 BigDecimal total = tradeIds.stream().distinct()
                         .map(id -> values.getOrDefault(id, BigDecimal.ZERO))
                         .reduce(BigDecimal.ZERO, BigDecimal::add);
-                applyRefreshedTotalValue(portfolio, total);
+                boolean hasOpenTrade = tradeIds.stream().map(tradesById::get)
+                        .anyMatch(t -> t.getStatus() == am.trade.models.enums.TradeStatus.OPEN);
+                setOpenPositions(portfolio, (int) tradeIds.stream().distinct().map(tradesById::get)
+                        .filter(t -> t.getStatus() == am.trade.models.enums.TradeStatus.OPEN).count());
+                if (total.signum() > 0 || !hasOpenTrade) {
+                    applyRefreshedTotalValue(portfolio, total);
+                }
             }
         }
-        return tradesById;
     }
 
     private void applyRefreshedTotalValue(PortfolioModel portfolio, BigDecimal total) {
         PortfolioMetrics metrics = portfolio.getMetrics();
         BigDecimal existing = metrics != null ? metrics.getTotalValue() : null;
-        if (total.signum() <= 0 || (existing != null && existing.signum() > 0
+        if ((existing != null && existing.compareTo(total) == 0) || (total.signum() > 0 && existing != null && existing.signum() > 0
                 && existing.subtract(total).abs().compareTo(BigDecimal.ONE) <= 0)) {
             return;
         }
@@ -354,6 +353,15 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         } catch (Exception e) {
             log.warn("Could not persist refreshed totalValue for {}: {}", portfolio.getPortfolioId(), e.getMessage());
         }
+    }
+
+    private void setOpenPositions(PortfolioModel portfolio, int openPositions) {
+        PortfolioMetrics metrics = portfolio.getMetrics();
+        if (metrics == null) {
+            metrics = PortfolioMetrics.builder().build();
+            portfolio.setMetrics(metrics);
+        }
+        metrics.setOpenPositions(openPositions);
     }
 
     /**

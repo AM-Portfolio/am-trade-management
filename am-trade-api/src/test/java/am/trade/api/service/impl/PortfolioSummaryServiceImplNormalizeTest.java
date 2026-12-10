@@ -216,10 +216,11 @@ class PortfolioSummaryServiceImplNormalizeTest {
     }
 
     @Test
-    void ownerSummaryExcludesFullyClosedBooksButKeepsThemStoredForAnalysis() {
+    void ownerSummaryKeepsFullyClosedBooksForAnalysisButZerosCurrentValue() {
         String owner = "test-owner";
         PortfolioModel openBook = portfolio(owner, "open-book", "open-trade");
         PortfolioModel closedBook = portfolio(owner, "history-book", "closed-trade");
+        closedBook.setMetrics(PortfolioMetrics.builder().totalValue(new BigDecimal("5000")).build());
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(openBook, closedBook));
         when(tradeDetailsService.findModelsByTradeIds(List.of("open-trade", "closed-trade")))
                 .thenReturn(List.of(
@@ -228,7 +229,10 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
         List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
 
-        assertEquals(List.of("open-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(List.of("open-book", "history-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(BigDecimal.ZERO, result.get(1).getMetrics().getTotalValue());
+        assertEquals(0, result.get(1).getMetrics().getOpenPositions());
+        verify(portfolioService).savePortfolio(closedBook);
     }
 
     @Test
@@ -245,10 +249,11 @@ class PortfolioSummaryServiceImplNormalizeTest {
     }
 
     @Test
-    void ownerSummaryFindsClosedTradesWhenLegacyPortfolioHasNoTradeIds() {
+    void ownerSummaryKeepsLegacyClosedBookForAnalysisAndZerosCurrentValue() {
         String owner = "test-owner";
         PortfolioModel legacyBook = PortfolioModel.builder()
-                .ownerId(owner).portfolioId("legacy-history").name("Legacy history").build();
+                .ownerId(owner).portfolioId("legacy-history").name("Legacy history")
+                .metrics(PortfolioMetrics.builder().totalValue(new BigDecimal("700")).build()).build();
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(legacyBook));
         when(tradeDetailsService.findByPortfolioIdIn(List.of("legacy-history")))
                 .thenReturn(List.of(TradeDetails.builder()
@@ -257,7 +262,8 @@ class PortfolioSummaryServiceImplNormalizeTest {
 
         List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
 
-        assertEquals(List.of(), result);
+        assertEquals(List.of(legacyBook), result);
+        assertEquals(BigDecimal.ZERO, result.get(0).getMetrics().getTotalValue());
     }
 
     private static PortfolioModel portfolio(String owner, String id, String... tradeIds) {
