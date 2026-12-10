@@ -81,4 +81,12 @@ public class PortfolioController {
         portfolioApiService.deletePortfolio(portfolioId, deleteTrades);
         return ResponseEntity.noContent().build();
     }
+
+    @Operation(summary = "Delete a portfolio by its literal ID")
+    @DeleteMapping(params = "portfolioId")
+    public ResponseEntity<Void> deletePortfolioByQuery(
+            @RequestParam String portfolioId,
+            @RequestParam(defaultValue = "false") boolean deleteTrades) {
+        return deletePortfolio(portfolioId, deleteTrades);
+    }
 }
