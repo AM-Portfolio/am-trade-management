@@ -70,19 +70,20 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
     }
     
     @Override
-    public void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds) {
-        if (tradeIds.isEmpty()) return;
-        Query query = Query.query(Criteria.where("portfolioId").is(portfolioId)
-                .and("tradeId").in(tradeIds));
-        mongoTemplate.remove(query, TradeDetailsEntity.class);
+    public void deleteOwnedPortfolioTrades(String portfolioId, String userId) {
+        mongoTemplate.remove(ownedPortfolioTrades(portfolioId, userId), TradeDetailsEntity.class);
     }
 
     @Override
-    public void unassignPortfolioTrades(String portfolioId) {
+    public void unassignPortfolioTrades(String portfolioId, String userId) {
         mongoTemplate.updateMulti(
-                Query.query(Criteria.where("portfolioId").is(portfolioId)),
+                ownedPortfolioTrades(portfolioId, userId),
                 new org.springframework.data.mongodb.core.query.Update().unset("portfolioId"),
                 TradeDetailsEntity.class);
+    }
+
+    private Query ownedPortfolioTrades(String portfolioId, String userId) {
+        return Query.query(Criteria.where("userId").is(userId).and("portfolioId").is(portfolioId));
     }
 
     @Override

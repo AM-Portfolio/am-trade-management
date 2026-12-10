@@ -3,7 +3,6 @@ package am.trade.api.service.impl;
 import am.trade.api.client.AmPortfolioDeleteClient;
 import am.trade.api.service.TradeApiService;
 import am.trade.common.models.PortfolioModel;
-import am.trade.common.models.TradeDetails;
 import am.trade.exceptions.TradeException;
 import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.TradeDetailsService;
@@ -17,7 +16,6 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
 import org.springframework.cache.CacheManager;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -69,13 +67,30 @@ class PortfolioApiServiceImplDeleteTest {
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(
                 Optional.of(PortfolioModel.builder().portfolioId(portfolioId)
                         .name(portfolioId).ownerId("owner-1").build()));
+        when(amPortfolioDeleteClient.deleteLegacyPortfolio(portfolioId, "owner-1")).thenReturn(true);
 
         service.deletePortfolio(portfolioId, false);
 
-        verify(tradeDetailsService).unassignPortfolioTrades(portfolioId);
-        verify(tradeDetailsService, never()).deletePortfolioTradeSnapshot(anyString(), anyList());
+        verify(amPortfolioDeleteClient).deleteLegacyPortfolio(portfolioId, "owner-1");
+        verify(tradeDetailsService).unassignPortfolioTrades(portfolioId, "owner-1");
+        verify(tradeDetailsService, never()).deleteOwnedPortfolioTrades(anyString(), anyString());
         verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
         verify(amPortfolioDeleteClient, never()).deleteBrokerPortfolio(anyString(), anyString());
+    }
+
+    @Test
+    void legacyRemoteFailureKeepsTheTradePortfolioAvailableForRetry() {
+        String id = "2 sources";
+        when(portfolioPersistenceService.findByPortfolioId(id)).thenReturn(Optional.of(
+                PortfolioModel.builder().portfolioId(id).name(id).ownerId("owner-1").build()));
+        when(amPortfolioDeleteClient.deleteLegacyPortfolio(id, "owner-1"))
+                .thenThrow(new IllegalStateException("Portfolio unavailable"));
+
+        TradeException error = assertThrows(TradeException.class, () -> service.deletePortfolio(id, true));
+
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatus());
+        verify(portfolioPersistenceService, never()).deleteByPortfolioId(anyString());
+        verify(tradeDetailsService, never()).deleteOwnedPortfolioTrades(anyString(), anyString());
     }
 
     @Test
@@ -116,17 +131,14 @@ class PortfolioApiServiceImplDeleteTest {
                 .ownerId("owner-1")
                 .build();
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.of(existing));
-        var trades = List.of(TradeDetails.builder().tradeId("trade-1").build(),
-                TradeDetails.builder().tradeId("trade-2").build());
-        when(tradeDetailsService.findModelsByPortfolioId(portfolioId)).thenReturn(trades);
         when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1")).thenReturn(true);
 
         service.deletePortfolio(portfolioId, true);
 
-        verify(tradeDetailsService).deletePortfolioTradeSnapshot(portfolioId, List.of("trade-1", "trade-2"));
+        verify(tradeDetailsService).deleteOwnedPortfolioTrades(portfolioId, "owner-1");
         verify(tradeDetailsService, never()).deleteByTradeId(anyString());
         verify(tradeApiService).publishBulkPortfolioSyncEvent(
-                portfolioId, "Upstox", "owner-1", trades, "DELETE_PORTFOLIO");
+                portfolioId, "Upstox", "owner-1", List.of(), "DELETE_PORTFOLIO");
         verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
         verify(amPortfolioDeleteClient, timeout(5000)).deleteBrokerPortfolio(portfolioId, "owner-1");
     }
@@ -140,7 +152,6 @@ class PortfolioApiServiceImplDeleteTest {
                 .ownerId("owner-1")
                 .build();
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.of(existing));
-        when(tradeDetailsService.findModelsByPortfolioId(portfolioId)).thenReturn(new ArrayList<>());
         when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1"))
                 .thenThrow(new IllegalStateException("am-portfolio unreachable"));
 

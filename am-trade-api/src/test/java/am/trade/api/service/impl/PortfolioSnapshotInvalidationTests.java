@@ -3,7 +3,6 @@ package am.trade.api.service.impl;
 import am.trade.api.client.AmPortfolioDeleteClient;
 import am.trade.api.service.TradeApiService;
 import am.trade.common.models.PortfolioModel;
-import am.trade.common.models.TradeDetails;
 import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.TradeDetailsService;
@@ -12,12 +11,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.concurrent.ConcurrentMapCache;
 
-import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 class PortfolioSnapshotInvalidationTests {
@@ -32,9 +28,8 @@ class PortfolioSnapshotInvalidationTests {
         when(portfolios.findByPortfolioId("portfolio"))
                 .thenReturn(Optional.of(PortfolioModel.builder()
                         .portfolioId("portfolio").ownerId("fixture-user").name("Fixture").build()));
-        when(details.findModelsByPortfolioId("portfolio"))
-                .thenReturn(List.of(TradeDetails.builder().tradeId("fixture-trade").build()));
         AmPortfolioDeleteClient brokerDelete = mock(AmPortfolioDeleteClient.class);
+        when(brokerDelete.deleteLegacyPortfolio("Fixture", "fixture-user")).thenReturn(true);
         var service = new PortfolioApiServiceImpl(portfolios, tradeApi, details, brokerDelete, caches);
 
         try (var user = mockStatic(UserContext.class)) {
@@ -42,9 +37,9 @@ class PortfolioSnapshotInvalidationTests {
             service.deletePortfolio("portfolio", true);
         }
 
-        verify(details).deletePortfolioTradeSnapshot(eq("portfolio"), anyList());
+        verify(details).deleteOwnedPortfolioTrades("portfolio", "fixture-user");
         verify(portfolios).deleteByPortfolioId("portfolio");
-        verifyNoInteractions(brokerDelete);
+        verify(brokerDelete).deleteLegacyPortfolio("Fixture", "fixture-user");
         assertNotNull(versions.get("fixture-user", String.class));
     }
 }

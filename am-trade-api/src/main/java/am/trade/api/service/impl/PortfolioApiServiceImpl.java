@@ -141,7 +141,11 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
     @Override
     @Transactional
-    @org.springframework.cache.annotation.CacheEvict(value = {"portfolioSummary", "tradeSummaryCache"}, allEntries = true)
+    @org.springframework.cache.annotation.Caching(evict = {
+            @org.springframework.cache.annotation.CacheEvict(value = "portfolioSummary",
+                    key = "T(com.am.security.context.UserContext).getUserIdOrThrow()"),
+            @org.springframework.cache.annotation.CacheEvict(value = "tradeSummaryCache", allEntries = true)
+    })
     public void deletePortfolio(String portfolioId, boolean deleteTrades) {
         String userId = UserContext.getUserIdOrThrow();
         log.info("Deleting portfolio: {} for user: {}. deleteTrades: {}", portfolioId, userId, deleteTrades);
@@ -186,20 +190,21 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             throw new IllegalArgumentException("You are not authorized to delete this portfolio");
         }
 
-        List<TradeDetails> trades = new ArrayList<>();
+        if (!brokerId) {
+            String name = existingPortfolio.getName();
+            deleteLegacyPortfolioCopy(name == null || name.isBlank() ? portfolioId : name, userId);
+        }
         if (deleteTrades) {
-            timeDeleteStage("local_trade_delete", () -> {
-                trades.addAll(tradeDetailsService.findModelsByPortfolioId(portfolioId));
-                tradeDetailsService.deletePortfolioTradeSnapshot(
-                        portfolioId, trades.stream().map(TradeDetails::getTradeId).toList());
-                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
-            });
+            timeDeleteStage("local_trade_delete", () ->
+                    tradeDetailsService.deleteOwnedPortfolioTrades(portfolioId, userId));
         } else {
             timeDeleteStage("local_trade_unassign", () ->
-                    tradeDetailsService.unassignPortfolioTrades(portfolioId));
+                    tradeDetailsService.unassignPortfolioTrades(portfolioId, userId));
         }
-        timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
-                portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO"));
+        if (brokerId) {
+            timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                    portfolioId, existingPortfolio.getName(), userId, List.of(), "DELETE_PORTFOLIO"));
+        }
 
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
         TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
@@ -221,6 +226,18 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             log.warn("Remote portfolio delete queue full; Kafka sync remains available portfolioId={}", portfolioId);
+        }
+    }
+
+    private void deleteLegacyPortfolioCopy(String name, String userId) {
+        try {
+            timeDeleteStage("remote_legacy_delete", () -> {
+                if (!amPortfolioDeleteClient.deleteLegacyPortfolio(name, userId)) {
+                    throw new IllegalStateException("Portfolio service did not confirm deletion");
+                }
+            });
+        } catch (IllegalStateException e) {
+            throw new TradeException("Unable to confirm deletion on Portfolio", e, HttpStatus.SERVICE_UNAVAILABLE);
         }
     }
 
