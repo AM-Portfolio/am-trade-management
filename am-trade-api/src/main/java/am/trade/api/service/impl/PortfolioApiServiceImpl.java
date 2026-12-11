@@ -143,11 +143,6 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
     @Override
     @Transactional
-    @org.springframework.cache.annotation.Caching(evict = {
-            @org.springframework.cache.annotation.CacheEvict(value = "portfolioSummary",
-                    key = "T(com.am.security.context.UserContext).getUserIdOrThrow()"),
-            @org.springframework.cache.annotation.CacheEvict(value = "tradeSummaryCache", allEntries = true)
-    })
     public void deletePortfolio(String portfolioId, boolean deleteTrades) {
         String userId = UserContext.getUserIdOrThrow();
         log.info("Deleting portfolio: {} for user: {}. deleteTrades: {}", portfolioId, userId, deleteTrades);
@@ -164,9 +159,12 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             // Portfolio-only book: am-portfolio is the only source of truth. Failure must not
             // return 204 (ghost remains). Map transport/config errors to a clean 503 body —
             // do not swallow like the local-present path below (local delete already succeeded).
+            // Historical trades can exist without a local PortfolioEntity. The explicit
+            // delete/unassign flag still applies to those owner-scoped rows.
+            removeOwnedTrades(portfolioId, userId, deleteTrades);
             try {
                 timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
-                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
+                evictDeleteCachesAfterCommit(userId);
             } catch (IllegalStateException e) {
                 log.error("am-portfolio sync-delete failed for portfolio-only book portfolioId={}: {}",
                         portfolioId, e.getMessage());
@@ -203,7 +201,7 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
         }
 
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
-        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
+        evictDeleteCachesAfterCommit(userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
 
         if (!brokerId) {
@@ -239,16 +237,7 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
         if (portfolio.isPresent()) {
             timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
         }
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    evictDeleteCaches(userId);
-                }
-            });
-        } else {
-            evictDeleteCaches(userId);
-        }
+        evictDeleteCachesAfterCommit(userId);
     }
 
     private void removeOwnedTrades(String portfolioId, String userId, boolean deleteTrades) {
@@ -268,6 +257,19 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             if (cache != null) cache.evictIfPresent(userId);
         } catch (RuntimeException e) {
             log.warn("Trade portfolio list cache eviction failed after deletion", e);
+        }
+    }
+
+    private void evictDeleteCachesAfterCommit(String userId) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    evictDeleteCaches(userId);
+                }
+            });
+        } else {
+            evictDeleteCaches(userId);
         }
     }
 

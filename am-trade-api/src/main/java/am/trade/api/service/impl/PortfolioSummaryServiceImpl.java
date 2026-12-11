@@ -254,8 +254,20 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         for (PortfolioModel portfolio : portfolios) {
             if (portfolio.getTradeIds() != null && !portfolio.getTradeIds().isEmpty()) continue;
             List<TradeDetails> legacyTrades = tradesByPortfolioId.get(portfolio.getPortfolioId());
-            if (legacyTrades == null || legacyTrades.isEmpty()
-                    || legacyTrades.stream().anyMatch(PortfolioSummaryServiceImpl::isOpenOrUnknown)) continue;
+            if (legacyTrades == null || legacyTrades.isEmpty()) continue;
+
+            // Older imported books can have trade records but no tradeIds array.
+            // Reconcile from the owner-scoped trade rows so stale snapshot value
+            // does not survive simply because the portfolio's ID list is absent.
+            List<TradeDetails> ownedTrades = legacyTrades.stream()
+                    .filter(Objects::nonNull)
+                    .filter(t -> portfolio.getOwnerId() != null
+                            && portfolio.getOwnerId().equals(t.getUserId()))
+                    .toList();
+            if (ownedTrades.isEmpty()
+                    || ownedTrades.stream().anyMatch(PortfolioSummaryServiceImpl::isOpenOrUnknown)) continue;
+
+            setTotalTrades(portfolio, ownedTrades.size());
             setOpenPositions(portfolio, 0);
             applyRefreshedTotalValue(portfolio, BigDecimal.ZERO);
         }
@@ -327,6 +339,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
                         .reduce(BigDecimal.ZERO, BigDecimal::add);
                 boolean hasOpenTrade = tradeIds.stream().map(tradesById::get)
                         .anyMatch(t -> t.getStatus() == am.trade.models.enums.TradeStatus.OPEN);
+                setTotalTrades(portfolio, (int) tradeIds.stream().distinct().count());
                 setOpenPositions(portfolio, (int) tradeIds.stream().distinct().map(tradesById::get)
                         .filter(t -> t.getStatus() == am.trade.models.enums.TradeStatus.OPEN).count());
                 if (total.signum() > 0 || !hasOpenTrade) {
@@ -362,6 +375,15 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
             portfolio.setMetrics(metrics);
         }
         metrics.setOpenPositions(openPositions);
+    }
+
+    private void setTotalTrades(PortfolioModel portfolio, int totalTrades) {
+        PortfolioMetrics metrics = portfolio.getMetrics();
+        if (metrics == null) {
+            metrics = PortfolioMetrics.builder().build();
+            portfolio.setMetrics(metrics);
+        }
+        metrics.setTotalTrades(totalTrades);
     }
 
     /**
