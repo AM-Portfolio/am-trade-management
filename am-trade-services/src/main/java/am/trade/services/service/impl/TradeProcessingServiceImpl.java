@@ -1,6 +1,7 @@
 package am.trade.services.service.impl;
 
 import am.trade.common.models.EntryExitInfo;
+import am.trade.common.models.ExecutionInfo;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
@@ -30,6 +31,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -102,9 +104,16 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
                 if (existingTrades != null && !existingTrades.isEmpty()) {
                     log.info("Combining {} existing trades with {} new trades for portfolio {}",
                             existingTrades.size(), tradeIds.size(), portfolioId);
-
-                    // Add all existing trades to the set to ensure uniqueness
-                    uniqueTradeIds.addAll(existingTrades);
+                    // Portfolio tradeIds can outlive deleted/replaced import cycles. Keep
+                    // only IDs that still resolve to an owned trade record.
+                    List<TradeDetails> existingDetails = tradeDetailsService.findModelsByTradeIds(existingTrades);
+                    if (existingDetails != null) {
+                        existingDetails.stream()
+                                .filter(Objects::nonNull)
+                                .map(TradeDetails::getTradeId)
+                                .filter(Objects::nonNull)
+                                .forEach(uniqueTradeIds::add);
+                    }
                 }
             }
 
@@ -535,7 +544,7 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
 
                     // Build the complete trade model
                     TradeDetails tradeDetails = TradeDetails.builder()
-                            .tradeId(UUID.randomUUID().toString()) // Generate a unique ID for the trade
+                            .tradeId(stableCycleId(portfolioId, symbol, tradePositionType, tradeCycle))
                             .portfolioId(portfolioId)
                             .userId(userId)
                             .symbol(symbol)
@@ -860,52 +869,109 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
      * Identifies separate trade cycles (buy-sell cycles) within the same symbol.
      * For example, if you buy 50, sell 50, then buy 10, sell 10, this should be treated as two separate trades.
      */
-    private List<List<TradeModel>> identifyTradeCycles(List<TradeModel> sortedTrades) {
+    List<List<TradeModel>> identifyTradeCycles(List<TradeModel> sortedTrades) {
         List<List<TradeModel>> tradeCycles = new ArrayList<>();
-        if (sortedTrades.isEmpty()) {
+        if (sortedTrades == null || sortedTrades.isEmpty()) {
             return tradeCycles;
         }
-        
-        // Determine if the overall position is LONG or SHORT based on the first trade
-        TradeModel firstTrade = sortedTrades.get(0);
-        TradePositionType positionType = determineTradeType(firstTrade);
-        
-        // Track the current position size
-        int currentPosition = 0;
+
+        // Signed position is positive for long and negative for short. Each fill is
+        // split at zero when it closes one side and opens the other.
+        long currentPosition = 0;
         List<TradeModel> currentCycle = new ArrayList<>();
-        
         for (TradeModel trade : sortedTrades) {
-            TradeType tradeType = trade.getBasicInfo().getTradeType();
-            int quantity = trade.getExecutionInfo().getQuantity() != null ? trade.getExecutionInfo().getQuantity() : 0;
-            
-            // Add the trade to the current cycle
-            currentCycle.add(trade);
-            
-            // Update position size based on trade type
-            if ((positionType == TradePositionType.LONG && tradeType == TradeType.BUY) ||
-                (positionType == TradePositionType.SHORT && tradeType == TradeType.SELL)) {
-                // Increasing position
-                currentPosition += quantity;
-            } else {
-                // Decreasing position
-                currentPosition -= quantity;
+            if (trade == null || trade.getBasicInfo() == null || trade.getExecutionInfo() == null
+                    || trade.getBasicInfo().getTradeType() == null
+                    || trade.getExecutionInfo().getQuantity() == null
+                    || trade.getExecutionInfo().getQuantity() <= 0) {
+                continue;
             }
-            
-            // If position is completely closed (back to zero) or flipped negative, end the current cycle
-            if (currentPosition <= 0 && !currentCycle.isEmpty()) {
+            TradeType tradeType = trade.getBasicInfo().getTradeType();
+            long signedQuantity = trade.getExecutionInfo().getQuantity().longValue()
+                    * (tradeType == TradeType.BUY ? 1L : -1L);
+
+            if (currentPosition == 0 || Long.signum(currentPosition) == Long.signum(signedQuantity)) {
+                currentCycle.add(trade);
+                currentPosition += signedQuantity;
+                continue;
+            }
+
+            long closeQuantity = Math.min(Math.abs(currentPosition), Math.abs(signedQuantity));
+            currentCycle.add(withQuantity(trade, Math.toIntExact(closeQuantity)));
+            currentPosition += Long.signum(signedQuantity) * closeQuantity;
+
+            if (currentPosition == 0) {
                 tradeCycles.add(new ArrayList<>(currentCycle));
                 currentCycle.clear();
-                // Reset position to track the flipped position if it went negative
-                currentPosition = Math.abs(currentPosition);
+            }
+
+            long openingQuantity = Math.abs(signedQuantity) - closeQuantity;
+            if (openingQuantity > 0) {
+                // The remainder of a reversal fill opens a new cycle on the opposite side.
+                currentCycle.add(withQuantity(trade, Math.toIntExact(openingQuantity)));
+                currentPosition = Long.signum(signedQuantity) * openingQuantity;
             }
         }
-        
-        // If there's an open position left, add it as the final cycle
+
         if (!currentCycle.isEmpty()) {
-            tradeCycles.add(currentCycle);
+            tradeCycles.add(new ArrayList<>(currentCycle));
         }
-        
         return tradeCycles;
+    }
+
+    private static TradeModel withQuantity(TradeModel original, int quantity) {
+        int originalQuantity = original.getExecutionInfo().getQuantity();
+        BigDecimal fraction = BigDecimal.valueOf(quantity)
+                .divide(BigDecimal.valueOf(originalQuantity), 12, RoundingMode.HALF_UP);
+        TradeModel.Charges charges = original.getCharges();
+        TradeModel.Financials financials = original.getFinancials();
+        return TradeModel.builder()
+                .basicInfo(original.getBasicInfo())
+                .instrumentInfo(original.getInstrumentInfo())
+                .fnoInfo(original.getFnoInfo())
+                .executionInfo(ExecutionInfo.builder()
+                        .tradeType(original.getExecutionInfo().getTradeType())
+                        .auction(original.getExecutionInfo().getAuction())
+                        .quantity(quantity)
+                        .price(original.getExecutionInfo().getPrice())
+                        .lotSize(original.getExecutionInfo().getLotSize())
+                        .orderType(original.getExecutionInfo().getOrderType())
+                        .build())
+                .charges(charges == null ? null : TradeModel.Charges.builder()
+                        .brokerage(scale(charges.getBrokerage(), fraction))
+                        .stt(scale(charges.getStt(), fraction))
+                        .transactionCharges(scale(charges.getTransactionCharges(), fraction))
+                        .stampDuty(scale(charges.getStampDuty(), fraction))
+                        .sebiCharges(scale(charges.getSebiCharges(), fraction))
+                        .gst(scale(charges.getGst(), fraction))
+                        .totalTaxes(scale(charges.getTotalTaxes(), fraction))
+                        .build())
+                .financials(financials == null ? null : TradeModel.Financials.builder()
+                        .turnover(scale(financials.getTurnover(), fraction))
+                        .netAmount(scale(financials.getNetAmount(), fraction))
+                        .build())
+                .build();
+    }
+
+    private static BigDecimal scale(BigDecimal value, BigDecimal fraction) {
+        return value == null ? null : value.multiply(fraction);
+    }
+
+    private static String stableCycleId(String portfolioId, String symbol, TradePositionType positionType,
+            List<TradeModel> cycle) {
+        StringBuilder identity = new StringBuilder(String.valueOf(portfolioId)).append('|')
+                .append(symbol == null ? "" : symbol.toUpperCase()).append('|').append(positionType);
+        for (int index = 0; index < cycle.size(); index++) {
+            TradeModel execution = cycle.get(index);
+            var basic = execution.getBasicInfo();
+            var details = execution.getExecutionInfo();
+            identity.append('|').append(basic.getTradeId() == null || basic.getTradeId().isBlank()
+                    ? String.valueOf(basic.getOrderExecutionTime()) + ':' + basic.getOrderId()
+                    : basic.getTradeId())
+                    .append('#').append(index).append(':').append(details.getTradeType()).append(':').append(details.getQuantity())
+                    .append(':').append(details.getPrice());
+        }
+        return UUID.nameUUIDFromBytes(identity.toString().getBytes(StandardCharsets.UTF_8)).toString();
     }
     
     private TradeStatus determineTradeStatus(

@@ -75,6 +75,21 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
     }
 
     @Override
+    public void deleteSupersededImportedCycles(String portfolioId, String userId,
+            List<String> executionIds, List<String> currentTradeIds) {
+        if (portfolioId == null || userId == null || executionIds == null || executionIds.isEmpty()) {
+            return;
+        }
+        Query query = Query.query(Criteria.where("userId").is(userId)
+                .and("portfolioId").is(portfolioId)
+                .and("tradeExecutions.basicInfo.tradeId").in(executionIds));
+        if (currentTradeIds != null && !currentTradeIds.isEmpty()) {
+            query.addCriteria(Criteria.where("tradeId").nin(currentTradeIds));
+        }
+        mongoTemplate.remove(query, TradeDetailsEntity.class);
+    }
+
+    @Override
     public void unassignPortfolioTrades(String portfolioId, String userId) {
         mongoTemplate.updateMulti(
                 ownedPortfolioTrades(portfolioId, userId),

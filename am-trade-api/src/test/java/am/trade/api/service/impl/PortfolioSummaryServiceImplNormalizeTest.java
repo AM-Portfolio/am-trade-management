@@ -259,6 +259,7 @@ class PortfolioSummaryServiceImplNormalizeTest {
         when(tradeDetailsService.findByPortfolioIdIn(List.of("legacy-history")))
                 .thenReturn(List.of(TradeDetails.builder()
                         .tradeId("closed-trade").portfolioId("legacy-history")
+                        .userId(owner)
                         .status(am.trade.models.enums.TradeStatus.WIN).build()));
 
         List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);

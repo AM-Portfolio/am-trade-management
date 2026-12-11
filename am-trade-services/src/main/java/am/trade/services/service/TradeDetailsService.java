@@ -25,6 +25,10 @@ public interface TradeDetailsService {
 
     void deleteOwnedPortfolioTrades(String portfolioId, String userId);
 
+    /** Remove previously imported cycles that contain any source execution in a re-import. */
+    void deleteSupersededImportedCycles(String portfolioId, String userId,
+            List<String> executionIds, List<String> currentTradeIds);
+
     void unassignPortfolioTrades(String portfolioId, String userId);
     
     void deleteByPortfolioId(String portfolioId);
