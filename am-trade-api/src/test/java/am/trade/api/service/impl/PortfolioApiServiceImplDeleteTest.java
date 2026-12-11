@@ -25,6 +25,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.when;
@@ -91,11 +92,10 @@ class PortfolioApiServiceImplDeleteTest {
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(
                 Optional.of(PortfolioModel.builder().portfolioId(portfolioId)
                         .name(portfolioId).ownerId("owner-1").build()));
-        when(amPortfolioDeleteClient.deleteLegacyPortfolio(portfolioId, "owner-1")).thenReturn(true);
-
         service.deletePortfolio(portfolioId, false);
 
-        verify(amPortfolioDeleteClient).deleteLegacyPortfolio(portfolioId, "owner-1");
+        verify(tradeApiService).publishBulkPortfolioSyncEvent(
+                eq(portfolioId), eq(portfolioId), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
         verify(tradeDetailsService).unassignPortfolioTrades(portfolioId, "owner-1");
         verify(tradeDetailsService, never()).deleteOwnedPortfolioTrades(anyString(), anyString());
         verify(portfolioPersistenceService).deleteByPortfolioId(portfolioId);
@@ -103,29 +103,26 @@ class PortfolioApiServiceImplDeleteTest {
     }
 
     @Test
-    void legacyRemoteFailureKeepsTheTradePortfolioAvailableForRetry() {
+    void legacyPortfolioDeleteUsesKafkaWithoutWaitingForRemote() {
         String id = "2 sources";
         when(portfolioPersistenceService.findByPortfolioId(id)).thenReturn(Optional.of(
                 PortfolioModel.builder().portfolioId(id).name(id).ownerId("owner-1").build()));
-        when(amPortfolioDeleteClient.deleteLegacyPortfolio(id, "owner-1"))
-                .thenThrow(new IllegalStateException("Portfolio unavailable"));
+        service.deletePortfolio(id, true);
 
-        TradeException error = assertThrows(TradeException.class, () -> service.deletePortfolio(id, true));
-
-        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatus());
-        verify(portfolioPersistenceService, never()).deleteByPortfolioId(anyString());
-        verify(tradeDetailsService, never()).deleteOwnedPortfolioTrades(anyString(), anyString());
+        verify(portfolioPersistenceService).deleteByPortfolioId(id);
+        verify(tradeDetailsService).deleteOwnedPortfolioTrades(id, "owner-1");
+        verify(tradeApiService).publishBulkPortfolioSyncEvent(
+                eq(id), eq(id), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
+        verifyNoInteractions(amPortfolioDeleteClient);
     }
 
     @Test
     void deletePortfolio_missingInTrade_syncDeletesOnAmPortfolio() {
         String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.empty());
-        when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1")).thenReturn(true);
-
         service.deletePortfolio(portfolioId, true);
 
-        verify(amPortfolioDeleteClient, timeout(5000)).deleteBrokerPortfolio(portfolioId, "owner-1");
+        verifyNoInteractions(amPortfolioDeleteClient);
         verify(tradeApiService).publishBulkPortfolioSyncEvent(
                 eq(portfolioId), eq(portfolioId), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
         verify(portfolioPersistenceService, never()).deleteByPortfolioId(anyString());
@@ -135,14 +132,14 @@ class PortfolioApiServiceImplDeleteTest {
     void deletePortfolio_missingInTrade_syncFailureMapsToServiceUnavailable() {
         String portfolioId = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
         when(portfolioPersistenceService.findByPortfolioId(portfolioId)).thenReturn(Optional.empty());
-        when(amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, "owner-1"))
-                .thenThrow(new IllegalStateException("am-portfolio unreachable"));
+        doThrow(new IllegalStateException("Kafka unavailable")).when(tradeApiService)
+                .publishBulkPortfolioSyncEvent(eq(portfolioId), eq(portfolioId), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
 
         TradeException ex = assertThrows(TradeException.class, () -> service.deletePortfolio(portfolioId, true));
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, ex.getStatus());
 
-        verify(tradeApiService, never()).publishBulkPortfolioSyncEvent(
-                anyString(), anyString(), anyString(), anyList(), anyString());
+        verify(tradeApiService).publishBulkPortfolioSyncEvent(
+                eq(portfolioId), eq(portfolioId), eq("owner-1"), anyList(), eq("DELETE_PORTFOLIO"));
         verify(portfolioPersistenceService, never()).deleteByPortfolioId(anyString());
     }
 

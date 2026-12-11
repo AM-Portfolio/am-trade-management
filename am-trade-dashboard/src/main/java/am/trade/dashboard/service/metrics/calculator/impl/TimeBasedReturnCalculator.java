@@ -27,41 +27,67 @@ public class TimeBasedReturnCalculator implements MetricsCalculator {
 
     @Override
     public BigDecimal calculate(List<TradeDetails> trades) {
-        // This method returns the annualized return as the primary metric
-        // Other metrics are calculated in calculateTimeBasedReturns
         if (trades == null || trades.isEmpty()) {
             return BigDecimal.ZERO;
         }
-        
-        // Filter trades with valid timestamps and sort chronologically
+
         List<TradeDetails> validTrades = trades.stream()
-                .filter(trade -> trade.getEntryInfo() != null && 
+                .filter(trade -> trade.getEntryInfo() != null &&
                                 trade.getEntryInfo().getTimestamp() != null &&
-                                trade.getMetrics() != null && 
+                                trade.getMetrics() != null &&
                                 trade.getMetrics().getProfitLoss() != null)
                 .sorted(Comparator.comparing(t -> t.getEntryInfo().getTimestamp()))
                 .collect(Collectors.toList());
-                
+
         if (validTrades.isEmpty()) {
             return BigDecimal.ZERO;
         }
-        
-        // Get first and last trade dates
+
         LocalDateTime firstTradeDate = validTrades.get(0).getEntryInfo().getTimestamp();
-        LocalDateTime lastTradeDate = validTrades.get(validTrades.size() - 1).getEntryInfo().getTimestamp();
-        
-        // Calculate total profit/loss
+        TradeDetails lastTrade = validTrades.get(validTrades.size() - 1);
+        LocalDateTime lastTradeDate = (lastTrade.getExitInfo() != null && lastTrade.getExitInfo().getTimestamp() != null)
+                ? lastTrade.getExitInfo().getTimestamp()
+                : lastTrade.getEntryInfo().getTimestamp();
+
         BigDecimal totalProfitLoss = validTrades.stream()
                 .map(trade -> trade.getMetrics().getProfitLoss())
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        
-        // Calculate trading period in years
-        double tradingYears = Math.max(0.1, ChronoUnit.DAYS.between(firstTradeDate, lastTradeDate) / 365.0);
-        
-        // Calculate annualized return (simple method)
-        return BigDecimal.valueOf(Math.pow(1 + totalProfitLoss.doubleValue(), 1 / tradingYears) - 1)
-                .multiply(new BigDecimal("100"))
-                .setScale(SCALE, ROUNDING_MODE);
+
+        BigDecimal totalInvested = validTrades.stream()
+                .map(TimeBasedReturnCalculator::resolveInvestedCapital)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        if (totalInvested.compareTo(BigDecimal.ZERO) <= 0) {
+            return BigDecimal.ZERO;
+        }
+
+        double periodReturnRatio = totalProfitLoss
+                .divide(totalInvested, 6, ROUNDING_MODE)
+                .doubleValue();
+        double tradingYears = Math.max(0.25, ChronoUnit.DAYS.between(firstTradeDate, lastTradeDate) / 365.0);
+        if (periodReturnRatio <= -1.0) {
+            return new BigDecimal("-100.00");
+        }
+        double annualized = (Math.pow(1.0 + periodReturnRatio, 1.0 / tradingYears) - 1.0) * 100.0;
+        if (!Double.isFinite(annualized)) {
+            return BigDecimal.ZERO;
+        }
+        return BigDecimal.valueOf(annualized).setScale(SCALE, ROUNDING_MODE);
+    }
+
+    private static BigDecimal resolveInvestedCapital(TradeDetails trade) {
+        if (trade == null || trade.getEntryInfo() == null) {
+            return BigDecimal.ZERO;
+        }
+        if (trade.getEntryInfo().getTotalValue() != null
+                && trade.getEntryInfo().getTotalValue().compareTo(BigDecimal.ZERO) > 0) {
+            return trade.getEntryInfo().getTotalValue();
+        }
+        if (trade.getEntryInfo().getPrice() != null && trade.getEntryInfo().getQuantity() != null) {
+            return trade.getEntryInfo().getPrice()
+                    .multiply(BigDecimal.valueOf(trade.getEntryInfo().getQuantity()));
+        }
+        return BigDecimal.ZERO;
     }
     
     /**

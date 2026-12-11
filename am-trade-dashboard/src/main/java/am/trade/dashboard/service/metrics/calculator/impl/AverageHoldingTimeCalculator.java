@@ -50,22 +50,45 @@ public class AverageHoldingTimeCalculator extends AbstractBigDecimalMetricCalcul
         Objects.requireNonNull(metrics, "metrics must not be null");
         BigDecimal totalHoldingMinutes = BigDecimal.ZERO;
         int sample = 0;
+        BigDecimal winMinutes = BigDecimal.ZERO;
+        int winSample = 0;
+        BigDecimal lossMinutes = BigDecimal.ZERO;
+        int lossSample = 0;
         for (TradeDetails trade : trades) {
             Duration holdingTime = holdDurationOrNull(trade);
             if (holdingTime == null || holdingTime.isNegative()) {
                 continue;
             }
-            totalHoldingMinutes = totalHoldingMinutes.add(minutesOf(holdingTime));
+            BigDecimal mins = minutesOf(holdingTime);
+            totalHoldingMinutes = totalHoldingMinutes.add(mins);
             sample++;
+            if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
+                int cmp = trade.getMetrics().getProfitLoss().compareTo(BigDecimal.ZERO);
+                if (cmp > 0) {
+                    winMinutes = winMinutes.add(mins);
+                    winSample++;
+                } else if (cmp < 0) {
+                    lossMinutes = lossMinutes.add(mins);
+                    lossSample++;
+                }
+            }
         }
         if (sample == 0) {
             metrics.setAverageHoldingTimeOverall(BigDecimal.ZERO);
             metrics.setAverageHoldingTimeMinutes(BigDecimal.ZERO);
+            metrics.setAverageHoldingTimeWinning(BigDecimal.ZERO);
+            metrics.setAverageHoldingTimeLosing(BigDecimal.ZERO);
             return;
         }
         BigDecimal avgMinutes = safeDivide(totalHoldingMinutes, BigDecimal.valueOf(sample));
         metrics.setAverageHoldingTimeMinutes(avgMinutes);
         metrics.setAverageHoldingTimeOverall(safeDivide(avgMinutes, BigDecimal.valueOf(60)));
+        metrics.setAverageHoldingTimeWinning(winSample > 0
+                ? safeDivide(safeDivide(winMinutes, BigDecimal.valueOf(winSample)), BigDecimal.valueOf(60))
+                : BigDecimal.ZERO);
+        metrics.setAverageHoldingTimeLosing(lossSample > 0
+                ? safeDivide(safeDivide(lossMinutes, BigDecimal.valueOf(lossSample)), BigDecimal.valueOf(60))
+                : BigDecimal.ZERO);
     }
 
     private static Duration holdDurationOrNull(TradeDetails trade) {

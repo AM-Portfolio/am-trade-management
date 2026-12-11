@@ -32,9 +32,16 @@ public class TradeTimingMetricsService {
         
         TradeTimingMetrics metrics = new TradeTimingMetrics();
         
-        // Sort trades by date for chronological analysis
-        List<TradeDetails> sortedTrades = new ArrayList<>(trades);
-        sortedTrades.sort(Comparator.comparing(t -> t.getEntryInfo().getTimestamp()));
+        // Filter to closed trades with valid entry timestamp and sort chronologically
+        List<TradeDetails> sortedTrades = trades.stream()
+                .filter(t -> t != null && t.isClosedRealizedTrade()
+                        && t.getEntryInfo() != null && t.getEntryInfo().getTimestamp() != null)
+                .sorted(Comparator.comparing(t -> t.getEntryInfo().getTimestamp()))
+                .toList();
+
+        if (sortedTrades.isEmpty()) {
+            return new TradeTimingMetrics();
+        }
         
         // Calculate entry timing quality
         BigDecimal totalEntryQuality = BigDecimal.ZERO;
@@ -117,20 +124,25 @@ public class TradeTimingMetricsService {
                 totalExitQuality.divide(BigDecimal.valueOf(exitQualityCount), SCALE, ROUNDING_MODE) :
                 BigDecimal.ZERO;
         
-        // Calculate timing improvement trend
+        // Calculate timing improvement trend (combine entry and exit when both present)
         BigDecimal entryTimingImprovement = calculateTrendSlope(entryQualityTrend);
         BigDecimal exitTimingImprovement = calculateTrendSlope(exitQualityTrend);
-        
-        // Calculate overall timing score
-        BigDecimal overallTimingScore = averageEntryQuality.add(averageExitQuality)
-                .divide(BigDecimal.valueOf(2), SCALE, ROUNDING_MODE);
-        
-        // Set calculated metrics
+        BigDecimal combinedImprovement;
+        if (entryQualityCount > 0 && exitQualityCount > 0) {
+            combinedImprovement = entryTimingImprovement.add(exitTimingImprovement)
+                    .divide(BigDecimal.valueOf(2), SCALE, ROUNDING_MODE);
+        } else if (exitQualityCount > 0) {
+            combinedImprovement = exitTimingImprovement;
+        } else {
+            combinedImprovement = entryTimingImprovement;
+        }
+
         metrics.setAverageEntryEfficiency(averageEntryQuality);
+        metrics.setEntryTimingScore(averageEntryQuality);
         metrics.setAverageExitEfficiency(averageExitQuality);
-        metrics.setTimingImprovementTrend(entryTimingImprovement);
-        metrics.setTimingImprovementTrend(exitTimingImprovement);
-        
+        metrics.setExitTimingScore(averageExitQuality);
+        metrics.setTimingImprovementTrend(combinedImprovement);
+
         return metrics;
     }
     

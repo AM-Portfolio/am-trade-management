@@ -37,32 +37,17 @@ public class DataValidationPreprocessor implements TradeDataPreprocessor {
     }
     
     /**
-     * Check if a trade has the minimum required data for metric calculations
-     * 
-     * @param trade The trade to validate
-     * @return True if the trade is valid, false otherwise
+     * Check if a trade is a closed/realized trade with valid profit/loss and entry/exit data.
+     * Unsold (OPEN) holdings must never enter realized performance calculations.
      */
     private boolean isValidTrade(TradeDetails trade) {
-        if (trade == null) {
+        if (trade == null || !trade.isClosedRealizedTrade()) {
             return false;
         }
-        
-        // Check if trade has metrics data
-        if (trade.getMetrics() == null) {
+        if (trade.getMetrics() == null || trade.getMetrics().getProfitLoss() == null) {
             return false;
         }
-        
-        // Check if trade has profit/loss data
-        if (trade.getMetrics().getProfitLoss() == null) {
-            return false;
-        }
-        
-        // Check if trade has entry information
-        if (trade.getEntryInfo() == null) {
-            return false;
-        }
-        
-        return true;
+        return trade.getEntryInfo() != null;
     }
     
     @Override

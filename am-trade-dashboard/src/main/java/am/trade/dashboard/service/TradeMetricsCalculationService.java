@@ -64,6 +64,7 @@ public class TradeMetricsCalculationService {
         List<TradeDetailsEntity> tradeEntities = tradeDetailsRepository.findByPortfolioIdIn(portfolioIds);
         List<TradeDetails> trades = tradeEntities.stream()
                 .map(tradeDetailsMapper::toTradeDetails)
+                .filter(t -> t != null && t.getStatus() != am.trade.models.enums.TradeStatus.OPEN)
                 .collect(Collectors.toList());
         
         if (trades.isEmpty()) {

@@ -96,10 +96,14 @@ public class TradeDistributionMetricsService {
         Set<LocalDate> overallActiveDays = new HashSet<>();
         BigDecimal overallEligiblePnl = BigDecimal.ZERO;
 
+        List<TradeDetails> realizedTrades = new ArrayList<>();
         for (TradeDetails trade : trades) {
-            if (trade.getMetrics() == null || trade.getMetrics().getProfitLoss() == null) {
+            if (trade == null || !trade.isClosedRealizedTrade()
+                    || trade.getMetrics() == null || trade.getMetrics().getProfitLoss() == null) {
                 openOrMissingPnl++;
+                continue;
             }
+            realizedTrades.add(trade);
 
             if (trade.getEntryInfo() == null || trade.getEntryInfo().getTimestamp() == null) {
                 skippedMissingEntry++;
@@ -113,10 +117,8 @@ public class TradeDistributionMetricsService {
             accumulate(monthStats, entryTs.getMonth().toString(), trade);
             accumulate(sessionStats, resolveSessionKey(entryTs), trade);
 
-            if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
-                overallActiveDays.add(entryTs.toLocalDate());
-                overallEligiblePnl = overallEligiblePnl.add(trade.getMetrics().getProfitLoss());
-            }
+            overallActiveDays.add(entryTs.toLocalDate());
+            overallEligiblePnl = overallEligiblePnl.add(trade.getMetrics().getProfitLoss());
 
             if (trade.getInstrumentInfo() != null && trade.getInstrumentInfo().getSegment() != null) {
                 String assetClass = trade.getInstrumentInfo().getSegment().toString();
@@ -194,7 +196,7 @@ public class TradeDistributionMetricsService {
         metrics.setOpenOrMissingPnlCount(openOrMissingPnl);
         metrics.setBadTimestampCount(badTimestamp);
         metrics.setTimezoneNote("entry_local_as_stored");
-        metrics.setTradingStyleHint(inferTradingStyleHint(trades));
+        metrics.setTradingStyleHint(inferTradingStyleHint(realizedTrades));
 
         return metrics;
     }

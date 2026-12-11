@@ -356,7 +356,7 @@ public class PortfolioUpdateConsumerService {
             if (event.getTimestamp() != null) {
                 entryInfo.setTimestamp(event.getTimestamp());
             } else {
-                entryInfo.setTimestamp(java.time.LocalDateTime.now());
+                entryInfo.setTimestamp(java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
             }
             trade.setEntryInfo(entryInfo);
 
