@@ -217,9 +217,14 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
             portfolios = List.of();
         }
 
+        portfolios = dropEmptyCdslAggregatorShells(portfolios);
+        boolean hasUserPortfolio = portfolios.stream().anyMatch(p -> p != null
+                && !isDemoNamed(p) && !isDemoPortfolioId(p.getPortfolioId())
+                && !"PAPER".equalsIgnoreCase(p.getKind()));
         // Personal DEMO stubs persisted on inject must not survive once am-portfolio
         // soft-hides Demo (real broker present → ensure returns null).
-        String ensuredPersonalDemoId = amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
+        String ensuredPersonalDemoId = hasUserPortfolio
+                ? null : amPortfolioDemoClient.ensurePersonalDemoId(ownerId);
         portfolios = normalizeOwnerPortfolios(portfolios, ownerId, ensuredPersonalDemoId);
         portfolios = dropEmptyCdslAggregatorShells(portfolios);
         if (ensuredPersonalDemoId == null || ensuredPersonalDemoId.isBlank()) {
