@@ -190,26 +190,29 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             throw new IllegalArgumentException("You are not authorized to delete this portfolio");
         }
 
-        if (!brokerId) {
-            String name = existingPortfolio.getName();
-            deleteLegacyPortfolioCopy(name == null || name.isBlank() ? portfolioId : name, userId);
-        }
         removeOwnedTrades(portfolioId, userId, deleteTrades);
         if (brokerId) {
             timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
                     portfolioId, existingPortfolio.getName(), userId, List.of(), "DELETE_PORTFOLIO"));
+        } else {
+            // Legacy trade books use a display name as their ID. Do not make the local
+            // delete wait for am-portfolio's HTTP service: that dependency used to turn
+            // a temporary outage into a failed delete and left the book visible. The
+            // existing Kafka consumer deletes the am-portfolio row by owner + name.
+            String name = existingPortfolio.getName();
+            String legacyName = name == null || name.isBlank() ? portfolioId : name;
+            timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                    portfolioId, legacyName, userId, List.of(), "DELETE_PORTFOLIO"));
         }
 
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
         evictDeleteCachesAfterCommit(userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
 
-        if (!brokerId) {
-            return;
-        }
-
-        // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts
-        // when Kafka fan-out is slow/missed. 404 is treated as success by the client.
+        // Dual-DB: broker-ID books are sync-deleted from am-portfolio in the background
+        // so transient downstream failures do not block the local delete response.
+        // Legacy-name books are removed by the DELETE_PORTFOLIO Kafka event above.
+        if (!brokerId) return;
         try {
             REMOTE_DELETE_EXECUTOR.execute(() -> {
                 try {
@@ -270,18 +273,6 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             });
         } else {
             evictDeleteCaches(userId);
-        }
-    }
-
-    private void deleteLegacyPortfolioCopy(String name, String userId) {
-        try {
-            timeDeleteStage("remote_legacy_delete", () -> {
-                if (!amPortfolioDeleteClient.deleteLegacyPortfolio(name, userId)) {
-                    throw new IllegalStateException("Portfolio service did not confirm deletion");
-                }
-            });
-        } catch (IllegalStateException e) {
-            throw new TradeException("Unable to confirm deletion on Portfolio", e, HttpStatus.SERVICE_UNAVAILABLE);
         }
     }
 

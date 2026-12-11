@@ -64,6 +64,10 @@ class TradeConsumerServicePortfolioSnapshotTests {
 
         var captured = forClass(PortfolioSyncEvent.class);
         verify(publisher).publishHoldingUpdate(captured.capture());
+        if (!savedTrades.isEmpty()) {
+            verify(details).deleteSupersededImportedCycles(eq("portfolio"), eq("owner"),
+                    org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(), anyList());
+        }
         return captured.getValue();
     }
 

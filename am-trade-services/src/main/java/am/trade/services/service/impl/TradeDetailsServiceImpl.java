@@ -93,7 +93,12 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         if (currentTradeIds != null && !currentTradeIds.isEmpty()) {
             query.addCriteria(Criteria.where("tradeId").nin(currentTradeIds));
         }
-        mongoTemplate.remove(query, TradeDetailsEntity.class);
+        var result = mongoTemplate.remove(query, TradeDetailsEntity.class);
+        if (result.getDeletedCount() > 0) {
+            log.info("Removed {} superseded imported cycles for owner={} portfolio={} (source executions={}, orders={})",
+                    result.getDeletedCount(), userId, portfolioId,
+                    executionIds == null ? 0 : executionIds.size(), orderIds == null ? 0 : orderIds.size());
+        }
     }
 
     @Override

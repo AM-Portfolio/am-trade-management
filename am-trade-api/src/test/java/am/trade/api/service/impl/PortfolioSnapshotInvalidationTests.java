@@ -29,7 +29,6 @@ class PortfolioSnapshotInvalidationTests {
                 .thenReturn(Optional.of(PortfolioModel.builder()
                         .portfolioId("portfolio").ownerId("fixture-user").name("Fixture").build()));
         AmPortfolioDeleteClient brokerDelete = mock(AmPortfolioDeleteClient.class);
-        when(brokerDelete.deleteLegacyPortfolio("Fixture", "fixture-user")).thenReturn(true);
         var service = new PortfolioApiServiceImpl(portfolios, tradeApi, details, brokerDelete, caches);
 
         try (var user = mockStatic(UserContext.class)) {
@@ -39,7 +38,9 @@ class PortfolioSnapshotInvalidationTests {
 
         verify(details).deleteOwnedPortfolioTrades("portfolio", "fixture-user");
         verify(portfolios).deleteByPortfolioId("portfolio");
-        verify(brokerDelete).deleteLegacyPortfolio("Fixture", "fixture-user");
+        verify(tradeApi).publishBulkPortfolioSyncEvent(
+                "portfolio", "Fixture", "fixture-user", java.util.List.of(), "DELETE_PORTFOLIO");
+        verifyNoInteractions(brokerDelete);
         assertNotNull(versions.get("fixture-user", String.class));
     }
 }
