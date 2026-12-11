@@ -300,7 +300,9 @@ public class PortfolioUpdateConsumerService {
         }
 
         if (event.getEquities() == null || event.getEquities().isEmpty()) {
-            log.info("PortfolioUpdateInboundEvent has no equities. Upserted portfolio only. EventId: {}", event.getId());
+            reconcileEmptyHoldingsSnapshot(portfolioId, userId);
+            log.info("PortfolioUpdateInboundEvent has no equities. Reconciled imported holdings for portfolio {}. EventId: {}",
+                    portfolioId, event.getId());
             return;
         }
 
@@ -501,5 +503,61 @@ public class PortfolioUpdateConsumerService {
         } catch (Exception e) {
             log.error("Failed to link trades and calculate metrics for portfolio {}: {}", portfolioId, e.getMessage(), e);
         }
+    }
+
+    /**
+     * Portfolio update events carry a full holdings snapshot. Remove only the synthetic
+     * open rows created from an earlier snapshot; they have no sell fills or realized P&L
+     * and must not survive after the source portfolio reports no holdings. Real closed
+     * trades remain linked so Analysis keeps its history.
+     */
+    private void reconcileEmptyHoldingsSnapshot(String portfolioId, String userId) {
+        List<TradeDetails> existing = tradeDetailsService.findModelsByPortfolioId(portfolioId);
+        if (existing == null) {
+            existing = List.of();
+        }
+
+        List<TradeDetails> staleImportedHoldings = existing.stream()
+                .filter(Objects::nonNull)
+                .filter(trade -> userId.equals(trade.getUserId()))
+                .filter(trade -> trade.getStatus() == TradeStatus.OPEN)
+                .filter(trade -> "Imported Holding".equalsIgnoreCase(trade.getStrategy()))
+                .filter(trade -> trade.getTradeId() != null)
+                .toList();
+        for (TradeDetails stale : staleImportedHoldings) {
+            tradeDetailsService.deleteByTradeId(stale.getTradeId());
+        }
+
+        List<TradeDetails> retained = existing.stream()
+                .filter(Objects::nonNull)
+                .filter(trade -> staleImportedHoldings.stream()
+                        .noneMatch(stale -> Objects.equals(stale.getTradeId(), trade.getTradeId())))
+                .toList();
+        portfolioService.updatePortfolioTrades(portfolioId, retained);
+
+        if (!retained.isEmpty()) {
+            tradeProcessingService.processTradeDetailsWithObjects(retained, portfolioId, userId);
+        } else {
+            portfolioService.findByPortfolioId(portfolioId).ifPresent(portfolio -> {
+                am.trade.common.models.PortfolioMetrics metrics = portfolio.getMetrics();
+                if (metrics == null) {
+                    metrics = am.trade.common.models.PortfolioMetrics.builder().build();
+                    portfolio.setMetrics(metrics);
+                }
+                metrics.setTotalTrades(0);
+                metrics.setWinningTrades(0);
+                metrics.setLosingTrades(0);
+                metrics.setBreakEvenTrades(0);
+                metrics.setOpenPositions(0);
+                metrics.setTotalValue(BigDecimal.ZERO);
+                metrics.setTotalProfit(BigDecimal.ZERO);
+                metrics.setTotalLoss(BigDecimal.ZERO);
+                metrics.setNetProfitLoss(BigDecimal.ZERO);
+                portfolioService.savePortfolio(portfolio);
+            });
+        }
+
+        log.info("Reconciled empty holdings snapshot for portfolio {}: removed {} synthetic open holdings; retained {} historical trades",
+                portfolioId, staleImportedHoldings.size(), retained.size());
     }
 }
