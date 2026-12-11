@@ -152,7 +152,24 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
         if (existingPortfolioOpt.isEmpty()) {
             if (!brokerId) {
-                throw new TradeException("Portfolio not found", HttpStatus.NOT_FOUND);
+                // Legacy Trade books use their display name as the identifier. A
+                // first delete can remove the local Trade row while an old or
+                // duplicate am-portfolio broker document is still visible. Allow
+                // the retry to publish the same owner-scoped delete so the
+                // portfolio consumer can remove every matching legacy row.
+                log.warn("Legacy portfolio {} is absent from local Trade DB; retrying owner-scoped delete", portfolioId);
+                removeOwnedTrades(portfolioId, userId, deleteTrades);
+                try {
+                    timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                            portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO"));
+                    evictDeleteCachesAfterCommit(userId);
+                } catch (Exception e) {
+                    log.error("Failed to publish legacy portfolio delete portfolioId={}: {}",
+                            portfolioId, e.getMessage(), e);
+                    throw new TradeException("Unable to queue portfolio deletion", e,
+                            HttpStatus.SERVICE_UNAVAILABLE);
+                }
+                return;
             }
             log.warn("Portfolio {} not found in local trade DB. Deleting through the portfolio sync event.",
                     portfolioId);
