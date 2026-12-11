@@ -154,31 +154,23 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             if (!brokerId) {
                 throw new TradeException("Portfolio not found", HttpStatus.NOT_FOUND);
             }
-            log.warn("Portfolio {} not found in local trade DB. Sync-deleting on am-portfolio (not Kafka-only).",
+            log.warn("Portfolio {} not found in local trade DB. Deleting through the portfolio sync event.",
                     portfolioId);
-            // Portfolio-only book: am-portfolio is the only source of truth. Failure must not
-            // return 204 (ghost remains). Map transport/config errors to a clean 503 body —
-            // do not swallow like the local-present path below (local delete already succeeded).
+            // Portfolio-only book: am-portfolio owns the record. Queue its owner-scoped
+            // DELETE_PORTFOLIO event instead of blocking on an internal HTTP route that may
+            // not exist on the currently deployed am-portfolio version.
             // Historical trades can exist without a local PortfolioEntity. The explicit
             // delete/unassign flag still applies to those owner-scoped rows.
             removeOwnedTrades(portfolioId, userId, deleteTrades);
             try {
-                timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
-                evictDeleteCachesAfterCommit(userId);
-            } catch (IllegalStateException e) {
-                log.error("am-portfolio sync-delete failed for portfolio-only book portfolioId={}: {}",
-                        portfolioId, e.getMessage());
-                throw new TradeException(
-                        "Unable to delete portfolio on am-portfolio: " + e.getMessage(),
-                        e,
-                        HttpStatus.SERVICE_UNAVAILABLE);
-            }
-            try {
                 timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
                         portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO"));
+                evictDeleteCachesAfterCommit(userId);
             } catch (Exception e) {
-                log.warn("Backup DELETE_PORTFOLIO Kafka dispatch failed after sync delete portfolioId={}: {}",
-                        portfolioId, e.getMessage());
+                log.error("Failed to publish portfolio-only delete event portfolioId={}: {}",
+                        portfolioId, e.getMessage(), e);
+                throw new TradeException("Unable to queue portfolio deletion", e,
+                        HttpStatus.SERVICE_UNAVAILABLE);
             }
             return;
         }
