@@ -159,9 +159,15 @@ public class TradeConsumerService {
                 .filter(id -> id != null && !id.isBlank())
                 .distinct()
                 .collect(Collectors.toList());
-        if (!sourceExecutionIds.isEmpty() && !savedTrades.isEmpty()) {
+        List<String> sourceOrderIds = event.getTrades().stream()
+                .filter(java.util.Objects::nonNull)
+                .map(t -> t.getBasicInfo() != null ? t.getBasicInfo().getOrderId() : null)
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .collect(Collectors.toList());
+        if ((!sourceExecutionIds.isEmpty() || !sourceOrderIds.isEmpty()) && !savedTrades.isEmpty()) {
             tradeDetailsService.deleteSupersededImportedCycles(
-                    portfolioId, event.getUserId(), sourceExecutionIds,
+                    portfolioId, event.getUserId(), sourceExecutionIds, sourceOrderIds,
                     savedTrades.stream().map(TradeDetails::getTradeId).filter(java.util.Objects::nonNull)
                             .collect(Collectors.toList()));
         }

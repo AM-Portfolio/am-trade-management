@@ -202,6 +202,30 @@ class PortfolioSummaryServiceImplNormalizeTest {
     }
 
     @Test
+    void ownerSummaryIncludesPersonalDemoAlongsideTradeOnlyBooks() {
+        String owner = "test-owner";
+        PortfolioModel tradeBook = PortfolioModel.builder()
+                .portfolioId("trade-only")
+                .ownerId(owner)
+                .name("Zerodha")
+                .tradeIds(List.of())
+                .build();
+        PortfolioModel template = PortfolioModel.builder()
+                .portfolioId(demoId)
+                .name(DEMO_DISPLAY_NAME)
+                .tradeIds(List.of())
+                .build();
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(tradeBook));
+        when(portfolioService.findByPortfolioId(demoId)).thenReturn(Optional.of(template));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("trade-only", personalDemoId),
+                result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(DEMO_DISPLAY_NAME, result.get(1).getName());
+    }
+
+    @Test
     void ownerSummaryKeepsSavedTotalsWhenTradeReadFails() {
         String owner = "test-owner";
         PortfolioModel first = portfolio(owner, "first", "t1");

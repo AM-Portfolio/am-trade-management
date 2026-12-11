@@ -76,13 +76,20 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
 
     @Override
     public void deleteSupersededImportedCycles(String portfolioId, String userId,
-            List<String> executionIds, List<String> currentTradeIds) {
-        if (portfolioId == null || userId == null || executionIds == null || executionIds.isEmpty()) {
+            List<String> executionIds, List<String> orderIds, List<String> currentTradeIds) {
+        List<Criteria> sourceMatches = new java.util.ArrayList<>();
+        if (executionIds != null && !executionIds.isEmpty()) {
+            sourceMatches.add(Criteria.where("tradeExecutions.basicInfo.tradeId").in(executionIds));
+        }
+        if (orderIds != null && !orderIds.isEmpty()) {
+            sourceMatches.add(Criteria.where("tradeExecutions.basicInfo.orderId").in(orderIds));
+        }
+        if (portfolioId == null || userId == null || sourceMatches.isEmpty()) {
             return;
         }
         Query query = Query.query(Criteria.where("userId").is(userId)
-                .and("portfolioId").is(portfolioId)
-                .and("tradeExecutions.basicInfo.tradeId").in(executionIds));
+                .and("portfolioId").is(portfolioId));
+        query.addCriteria(new Criteria().orOperator(sourceMatches.toArray(Criteria[]::new)));
         if (currentTradeIds != null && !currentTradeIds.isEmpty()) {
             query.addCriteria(Criteria.where("tradeId").nin(currentTradeIds));
         }

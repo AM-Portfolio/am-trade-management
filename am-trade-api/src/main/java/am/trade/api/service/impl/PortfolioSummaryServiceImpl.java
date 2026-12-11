@@ -228,10 +228,12 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
             portfolios = keepOnlyMatchingDemoId(portfolios, ensuredPersonalDemoId);
         }
 
-        if (portfolios.isEmpty()) {
+        if (!containsDemoPortfolio(portfolios)) {
             PortfolioModel injected = tryInjectDemo(ownerId, ensuredPersonalDemoId);
             if (injected != null) {
-                portfolios = List.of(injected);
+                List<PortfolioModel> withDemo = new ArrayList<>(portfolios);
+                withDemo.add(injected);
+                portfolios = withDemo;
                 log.info("Injected demo portfolio {} for ownerId {} (template={})",
                         injected.getPortfolioId(), ownerId, demoPortfolioId);
             }
