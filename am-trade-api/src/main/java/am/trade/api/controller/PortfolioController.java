@@ -89,4 +89,12 @@ public class PortfolioController {
             @RequestParam(defaultValue = "false") boolean deleteTrades) {
         return deletePortfolio(portfolioId, deleteTrades);
     }
+
+    @DeleteMapping("/{portfolioId}/trade-records")
+    public ResponseEntity<Void> deleteTradeRecords(
+            @PathVariable String portfolioId,
+            @RequestParam(defaultValue = "false") boolean deleteTrades) {
+        portfolioApiService.deleteTradeRecords(portfolioId, deleteTrades);
+        return ResponseEntity.noContent().build();
+    }
 }

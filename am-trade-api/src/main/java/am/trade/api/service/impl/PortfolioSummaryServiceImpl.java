@@ -349,7 +349,7 @@ public class PortfolioSummaryServiceImpl implements PortfolioSummaryService {
         }
         metrics.setTotalValue(total);
         try {
-            portfolioService.savePortfolio(portfolio);
+            portfolioService.updatePortfolioValueIfPresent(portfolio, total);
         } catch (Exception e) {
             log.warn("Could not persist refreshed totalValue for {}: {}", portfolio.getPortfolioId(), e.getMessage());
         }

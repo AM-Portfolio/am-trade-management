@@ -27,4 +27,6 @@ public interface PortfolioApiService {
      * @param deleteTrades Whether to also delete all trades in this portfolio
      */
     void deletePortfolio(String portfolioId, boolean deleteTrades);
+
+    void deleteTradeRecords(String portfolioId, boolean deleteTrades);
 }

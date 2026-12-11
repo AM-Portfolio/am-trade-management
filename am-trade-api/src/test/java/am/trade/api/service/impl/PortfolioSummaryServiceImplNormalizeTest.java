@@ -232,7 +232,8 @@ class PortfolioSummaryServiceImplNormalizeTest {
         assertEquals(List.of("open-book", "history-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
         assertEquals(BigDecimal.ZERO, result.get(1).getMetrics().getTotalValue());
         assertEquals(0, result.get(1).getMetrics().getOpenPositions());
-        verify(portfolioService).savePortfolio(closedBook);
+        verify(portfolioService).updatePortfolioValueIfPresent(closedBook, BigDecimal.ZERO);
+        verify(portfolioService, never()).savePortfolio(closedBook);
     }
 
     @Test

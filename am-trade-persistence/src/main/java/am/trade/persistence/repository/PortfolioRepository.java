@@ -1,5 +1,6 @@
 package am.trade.persistence.repository;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -8,6 +9,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.repository.MongoRepository;
 import org.springframework.data.mongodb.repository.Query;
+import org.springframework.data.mongodb.repository.Update;
 import org.springframework.stereotype.Repository;
 
 import am.trade.persistence.entity.PortfolioEntity;
@@ -25,6 +27,10 @@ public interface PortfolioRepository extends MongoRepository<PortfolioEntity, St
      * @return Optional containing the portfolio if found
      */
     Optional<PortfolioEntity> findByPortfolioId(String portfolioId);
+
+    @Query("{ '_id': ?0, 'ownerId': ?1 }")
+    @Update(pipeline = "{ '$set': { 'metrics': { '$mergeObjects': ['$metrics', { 'totalValue': ?2 }] } } }")
+    long updateExistingPortfolioValue(String portfolioId, String ownerId, BigDecimal value);
     
     /**
      * Find all portfolios owned by a specific user

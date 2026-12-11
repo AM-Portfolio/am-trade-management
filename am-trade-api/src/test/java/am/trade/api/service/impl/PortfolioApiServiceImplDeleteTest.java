@@ -28,6 +28,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @ExtendWith(MockitoExtension.class)
 class PortfolioApiServiceImplDeleteTest {
@@ -59,6 +60,29 @@ class PortfolioApiServiceImplDeleteTest {
     @AfterEach
     void tearDown() {
         UserContext.clear();
+    }
+
+    @Test
+    void tradeCleanupAfterPortfolioDeleteIsIdempotentAndOwnerScoped() {
+        String id = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
+        when(portfolioPersistenceService.findByPortfolioId(id)).thenReturn(Optional.empty());
+
+        service.deleteTradeRecords(id, true);
+
+        verify(tradeDetailsService).deleteOwnedPortfolioTrades(id, "owner-1");
+        verifyNoInteractions(amPortfolioDeleteClient, tradeApiService);
+    }
+
+    @Test
+    void tradeCleanupRejectsAnotherOwnersPortfolio() {
+        String id = "bfb9e838-1eb0-49b7-822e-7378c2eb5899";
+        when(portfolioPersistenceService.findByPortfolioId(id)).thenReturn(Optional.of(
+                PortfolioModel.builder().portfolioId(id).ownerId("other-owner").build()));
+
+        var error = assertThrows(TradeException.class, () -> service.deleteTradeRecords(id, true));
+
+        assertEquals(HttpStatus.FORBIDDEN, error.getStatus());
+        verifyNoInteractions(tradeDetailsService, amPortfolioDeleteClient, tradeApiService);
     }
 
     @Test
