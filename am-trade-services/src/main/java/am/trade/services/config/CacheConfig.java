@@ -16,6 +16,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
+import org.springframework.data.redis.cache.RedisCacheWriter;
+import org.springframework.data.redis.cache.BatchStrategies;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
@@ -146,7 +148,13 @@ public class CacheConfig {
                 cacheConfigurations.put("marketDataLastKnownQuotes", defaultConfig.entryTtl(
                                 Duration.ofHours(Math.max(1, marketDataLastKnownExpiryHours))));
 
-                return RedisCacheManager.builder(redisConnectionFactory)
+                // allEntries cache eviction must not use Redis KEYS: the runtime Redis ACL
+                // intentionally blocks KEYS because it can scan the entire production DB.
+                // SCAN keeps eviction compatible with that least-privilege account.
+                RedisCacheWriter cacheWriter = RedisCacheWriter.nonLockingRedisCacheWriter(
+                                redisConnectionFactory, BatchStrategies.scan(1_000));
+
+                return RedisCacheManager.builder(cacheWriter)
                                 .cacheDefaults(defaultConfig)
                                 .withInitialCacheConfigurations(cacheConfigurations)
                                 .build();
