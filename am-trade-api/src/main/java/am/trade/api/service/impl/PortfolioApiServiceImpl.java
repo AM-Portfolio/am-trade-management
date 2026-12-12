@@ -49,7 +49,6 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
     @Override
     @Transactional
-    @org.springframework.cache.annotation.CacheEvict(value = {"portfolioSummary", "tradeSummaryCache"}, allEntries = true)
     public PortfolioModel createPortfolio(PortfolioCreateRequest request) {
         String userId = UserContext.getUserIdOrThrow();
         log.info("Creating new portfolio for user: {}", userId);
@@ -84,7 +83,23 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
         PortfolioModel saved = portfolioPersistenceService.savePortfolio(portfolioModel);
         tradeApiService.publishBulkPortfolioSyncEvent(saved.getPortfolioId(), saved.getName(), saved.getOwnerId(), new ArrayList<>(), "CREATE");
+        // A new portfolio only changes this owner's portfolio list. Avoid the old
+        // allEntries eviction here: with Redis ACL-safe SCAN it can walk the whole
+        // cache and keep the gateway request open until the OMS times out.
+        evictPortfolioSummaryForOwner(saved.getOwnerId());
         return saved;
+    }
+
+    private void evictPortfolioSummaryForOwner(String ownerId) {
+        if (ownerId == null || ownerId.isBlank()) return;
+        try {
+            var cache = cacheManager.getCache("portfolioSummary");
+            if (cache != null) cache.evictIfPresent(ownerId);
+        } catch (RuntimeException e) {
+            // Cache invalidation is best-effort; creation must remain available when
+            // Redis is unavailable or temporarily rejects a command.
+            log.warn("Portfolio summary cache eviction failed for owner {}: {}", ownerId, e.getMessage());
+        }
     }
 
     @Override
