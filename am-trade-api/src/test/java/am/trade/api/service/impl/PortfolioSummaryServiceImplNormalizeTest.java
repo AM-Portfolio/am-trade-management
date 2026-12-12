@@ -189,16 +189,34 @@ class PortfolioSummaryServiceImplNormalizeTest {
         PortfolioModel second = portfolio(owner, "second", "t2");
         PortfolioModel demo = portfolio(owner, demoId, "t3");
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(first, second, demo));
-        when(tradeDetailsService.findModelsByTradeIds(List.of("t1", "t2", "t3")))
-                .thenReturn(List.of(trade("t1", "100"), trade("t2", "200"), trade("t3", "300")));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("t1", "t2")))
+                .thenReturn(List.of(trade("t1", "100"), trade("t2", "200")));
 
         List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
 
-        assertEquals(List.of("first", "second", personalDemoId), result.stream().map(PortfolioModel::getPortfolioId).toList());
-        assertEquals(List.of(new BigDecimal("100"), new BigDecimal("200"), new BigDecimal("300")),
+        assertEquals(List.of("first", "second"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(List.of(new BigDecimal("100"), new BigDecimal("200")),
                 result.stream().map(p -> p.getMetrics().getTotalValue()).toList());
-        verify(tradeDetailsService).findModelsByTradeIds(List.of("t1", "t2", "t3"));
-        verify(amPortfolioDemoClient).ensurePersonalDemoId(owner);
+        verify(tradeDetailsService).findModelsByTradeIds(List.of("t1", "t2"));
+        verify(amPortfolioDemoClient, never()).ensurePersonalDemoId(owner);
+    }
+
+    @Test
+    void ownerSummaryHidesPersonalDemoWhenTradeOnlyBookExists() {
+        String owner = "test-owner";
+        PortfolioModel tradeBook = PortfolioModel.builder()
+                .portfolioId("trade-only")
+                .ownerId(owner)
+                .name("Zerodha")
+                .tradeIds(List.of())
+                .build();
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(tradeBook));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("trade-only"),
+                result.stream().map(PortfolioModel::getPortfolioId).toList());
+        verify(amPortfolioDemoClient, never()).ensurePersonalDemoId(owner);
     }
 
     @Test
@@ -215,12 +233,66 @@ class PortfolioSummaryServiceImplNormalizeTest {
         verify(portfolioService, never()).savePortfolio(any());
     }
 
+    @Test
+    void ownerSummaryKeepsFullyClosedBooksForAnalysisButZerosCurrentValue() {
+        String owner = "test-owner";
+        PortfolioModel openBook = portfolio(owner, "open-book", "open-trade");
+        PortfolioModel closedBook = portfolio(owner, "history-book", "closed-trade");
+        closedBook.setMetrics(PortfolioMetrics.builder().totalValue(new BigDecimal("5000")).build());
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(openBook, closedBook));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("open-trade", "closed-trade")))
+                .thenReturn(List.of(
+                        TradeDetails.builder().tradeId("open-trade").status(am.trade.models.enums.TradeStatus.OPEN).build(),
+                        TradeDetails.builder().tradeId("closed-trade").status(am.trade.models.enums.TradeStatus.WIN).build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("open-book", "history-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+        assertEquals(BigDecimal.ZERO, result.get(1).getMetrics().getTotalValue());
+        assertEquals(0, result.get(1).getMetrics().getOpenPositions());
+        verify(portfolioService).updatePortfolioValueIfPresent(closedBook, BigDecimal.ZERO);
+        verify(portfolioService, never()).savePortfolio(closedBook);
+    }
+
+    @Test
+    void ownerSummaryKeepsBooksWhenTradeStatusIsUnknown() {
+        String owner = "test-owner";
+        PortfolioModel book = portfolio(owner, "unknown-status-book", "legacy-trade");
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(book));
+        when(tradeDetailsService.findModelsByTradeIds(List.of("legacy-trade")))
+                .thenReturn(List.of(TradeDetails.builder().tradeId("legacy-trade").build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of("unknown-status-book"), result.stream().map(PortfolioModel::getPortfolioId).toList());
+    }
+
+    @Test
+    void ownerSummaryKeepsLegacyClosedBookForAnalysisAndZerosCurrentValue() {
+        String owner = "test-owner";
+        PortfolioModel legacyBook = PortfolioModel.builder()
+                .ownerId(owner).portfolioId("legacy-history").name("Legacy history")
+                .metrics(PortfolioMetrics.builder().totalValue(new BigDecimal("700")).build()).build();
+        when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(legacyBook));
+        when(tradeDetailsService.findByPortfolioIdIn(List.of("legacy-history")))
+                .thenReturn(List.of(TradeDetails.builder()
+                        .tradeId("closed-trade").portfolioId("legacy-history")
+                        .userId(owner)
+                        .status(am.trade.models.enums.TradeStatus.WIN).build()));
+
+        List<PortfolioModel> result = service.getPortfolioSummariesByOwnerId(owner);
+
+        assertEquals(List.of(legacyBook), result);
+        assertEquals(BigDecimal.ZERO, result.get(0).getMetrics().getTotalValue());
+    }
+
     private static PortfolioModel portfolio(String owner, String id, String... tradeIds) {
         return PortfolioModel.builder().ownerId(owner).portfolioId(id).name(id).tradeIds(List.of(tradeIds)).build();
     }
 
     private static TradeDetails trade(String id, String cost) {
         return TradeDetails.builder().tradeId(id)
+                .status(am.trade.models.enums.TradeStatus.OPEN)
                 .entryInfo(EntryExitInfo.builder().totalValue(new BigDecimal(cost)).build()).build();
     }
 
@@ -238,7 +310,6 @@ class PortfolioSummaryServiceImplNormalizeTest {
     @Test
     void getPortfolioSummaries_realBroker_dropsPersistedDemoStub() {
         String owner = "owner-" + UUID.randomUUID();
-        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(
                 PortfolioModel.builder()
                         .portfolioId(personalDemoId)
@@ -388,7 +459,6 @@ class PortfolioSummaryServiceImplNormalizeTest {
     @Test
     void getPortfolioSummaries_hidesEmptyCdslCas() {
         String owner = "owner-" + UUID.randomUUID();
-        when(amPortfolioDemoClient.ensurePersonalDemoId(owner)).thenReturn(null);
         when(portfolioService.findByOwnerId(owner)).thenReturn(List.of(
                 PortfolioModel.builder()
                         .portfolioId(UUID.randomUUID().toString())

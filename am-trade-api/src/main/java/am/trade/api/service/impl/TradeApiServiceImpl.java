@@ -143,8 +143,8 @@ public class TradeApiServiceImpl implements TradeApiService {
         // Authoritative write-path validation (throws → 400)
         tradeValidator.validateTrade(tradeDetails);
 
-        // Never trust client-forged P&L — processing recomputes for closed trades
-        tradeDetails.setMetrics(null);
+        // Never trust client-forged P&L — compute server-side for closed trades; null for open
+        tradeDetails.setMetrics(recomputeServerMetricsIfClosed(tradeDetails));
 
         // Generate a new trade ID if not provided
         if (tradeDetails.getTradeId() == null || tradeDetails.getTradeId().isEmpty()) {
@@ -399,8 +399,8 @@ public class TradeApiServiceImpl implements TradeApiService {
         // Same hard rules as create
         tradeValidator.validateTrade(tradeDetails);
 
-        // Never trust client-forged P&L
-        tradeDetails.setMetrics(null);
+        // Never trust client-forged P&L — compute server-side for closed trades; null for open
+        tradeDetails.setMetrics(recomputeServerMetricsIfClosed(tradeDetails));
 
         // Handle attachments merging
         handleAttachmentsMerging(tradeId, tradeDetails, originalTrade);
@@ -647,8 +647,8 @@ public class TradeApiServiceImpl implements TradeApiService {
                 trade.setTradePositionType(TradePositionType.LONG);
             }
             tradeValidator.validateTrade(trade);
-            // Never trust client-forged P&L in batch either
-            trade.setMetrics(null);
+            // Never trust client-forged P&L in batch either — compute server-side for closed trades
+            trade.setMetrics(recomputeServerMetricsIfClosed(trade));
         }
         log.info("All trades in batch passed validation");
     }
@@ -1365,5 +1365,13 @@ public class TradeApiServiceImpl implements TradeApiService {
         return portfolioPersistenceService.findByPortfolioId(portfolioId)
                 .map(p -> p.getKind() != null ? p.getKind() : "BROKER")
                 .orElse("BROKER");
+    }
+
+    private static am.trade.common.models.TradeMetrics recomputeServerMetricsIfClosed(TradeDetails trade) {
+        if (trade == null || !trade.isClosedRealizedTrade()) {
+            return null;
+        }
+        return am.trade.services.service.impl.TradeProcessingServiceImpl.computeRealizedTradeMetrics(
+                trade.getEntryInfo(), trade.getExitInfo(), trade.getTradePositionType());
     }
 }

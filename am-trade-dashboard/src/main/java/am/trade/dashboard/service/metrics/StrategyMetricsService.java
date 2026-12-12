@@ -32,9 +32,10 @@ public class StrategyMetricsService {
 
         Map<String, StrategyPerformanceMetrics> result = new HashMap<>();
 
-        // Group trades by strategy
+        // Group closed realized trades by strategy (exclude unsold/OPEN positions)
         Map<String, List<TradeDetails>> tradesByStrategy = trades.stream()
-                .filter(t -> t.getStrategy() != null && !t.getStrategy().trim().isEmpty())
+                .filter(t -> t != null && t.isClosedRealizedTrade()
+                        && t.getStrategy() != null && !t.getStrategy().trim().isEmpty())
                 .collect(Collectors.groupingBy(TradeDetails::getStrategy));
 
         for (Map.Entry<String, List<TradeDetails>> entry : tradesByStrategy.entrySet()) {
@@ -55,16 +56,40 @@ public class StrategyMetricsService {
             return metrics;
         }
         
-        int totalTrades = trades.size();
+        int eligibleTrades = 0;
         int winningTrades = 0;
         BigDecimal totalProfit = BigDecimal.ZERO;
         BigDecimal totalLoss = BigDecimal.ZERO;
         BigDecimal totalProfitLoss = BigDecimal.ZERO;
+        BigDecimal cumulative = BigDecimal.ZERO;
+        BigDecimal peak = BigDecimal.ZERO;
+        BigDecimal maxDrawdown = BigDecimal.ZERO;
+        List<BigDecimal> pnls = new java.util.ArrayList<>();
 
-        for (TradeDetails trade : trades) {
+        List<TradeDetails> ordered = trades.stream()
+                .sorted(java.util.Comparator.comparing(
+                        t -> t.getExitInfo() != null && t.getExitInfo().getTimestamp() != null
+                                ? t.getExitInfo().getTimestamp()
+                                : (t.getEntryInfo() != null ? t.getEntryInfo().getTimestamp() : null),
+                        java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
+                .toList();
+
+        for (TradeDetails trade : ordered) {
             if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
                 BigDecimal pl = trade.getMetrics().getProfitLoss();
+                eligibleTrades++;
+                pnls.add(pl);
                 totalProfitLoss = totalProfitLoss.add(pl);
+
+                cumulative = cumulative.add(pl);
+                if (cumulative.compareTo(peak) > 0) {
+                    peak = cumulative;
+                } else {
+                    BigDecimal dd = peak.subtract(cumulative);
+                    if (dd.compareTo(maxDrawdown) > 0) {
+                        maxDrawdown = dd;
+                    }
+                }
                 
                 if (pl.compareTo(BigDecimal.ZERO) > 0) {
                     winningTrades++;
@@ -78,10 +103,12 @@ public class StrategyMetricsService {
         // Total P&L
         metrics.setTotalProfitLoss(totalProfitLoss);
         
-        // Win Rate
-        BigDecimal winRate = BigDecimal.valueOf(winningTrades)
-                .divide(BigDecimal.valueOf(totalTrades), SCALE, ROUNDING_MODE)
-                .multiply(BigDecimal.valueOf(100));
+        // Win Rate (over eligible closed trades, not total raw records)
+        BigDecimal winRate = eligibleTrades > 0
+                ? BigDecimal.valueOf(winningTrades)
+                        .divide(BigDecimal.valueOf(eligibleTrades), SCALE, ROUNDING_MODE)
+                        .multiply(BigDecimal.valueOf(100))
+                : BigDecimal.ZERO;
         metrics.setWinRate(winRate);
         
         // Profit Factor
@@ -89,19 +116,33 @@ public class StrategyMetricsService {
         if (totalLoss.compareTo(BigDecimal.ZERO) > 0) {
             profitFactor = totalProfit.divide(totalLoss, SCALE, ROUNDING_MODE);
         } else if (totalProfit.compareTo(BigDecimal.ZERO) > 0) {
-            profitFactor = BigDecimal.valueOf(999.99); // Arbitrary high number if no losses
+            profitFactor = BigDecimal.valueOf(999.99);
         }
         metrics.setProfitFactor(profitFactor);
         
-        // Expectancy (Average P&L per trade)
-        BigDecimal expectancy = totalProfitLoss.divide(BigDecimal.valueOf(totalTrades), SCALE, ROUNDING_MODE);
+        // Expectancy (Average P&L per eligible closed trade)
+        BigDecimal expectancy = eligibleTrades > 0
+                ? totalProfitLoss.divide(BigDecimal.valueOf(eligibleTrades), SCALE, ROUNDING_MODE)
+                : BigDecimal.ZERO;
         metrics.setExpectancy(expectancy);
-        
-        // Stub values for more complex metrics
-        metrics.setSharpeRatio(BigDecimal.ZERO);
-        metrics.setMaxDrawdown(BigDecimal.ZERO);
-        metrics.setConsistencyScore(BigDecimal.valueOf(50));
-        metrics.setAdaptabilityScore(BigDecimal.valueOf(50));
+        metrics.setMaxDrawdown(maxDrawdown);
+
+        // Trade-level Sharpe (mean / stddev) when sample >= 2
+        BigDecimal sharpe = BigDecimal.ZERO;
+        if (pnls.size() >= 2) {
+            BigDecimal mean = expectancy;
+            BigDecimal variance = BigDecimal.ZERO;
+            for (BigDecimal p : pnls) {
+                BigDecimal diff = p.subtract(mean);
+                variance = variance.add(diff.multiply(diff));
+            }
+            variance = variance.divide(BigDecimal.valueOf(pnls.size() - 1), SCALE, ROUNDING_MODE);
+            double std = Math.sqrt(variance.doubleValue());
+            if (std > 0) {
+                sharpe = mean.divide(BigDecimal.valueOf(std), SCALE, ROUNDING_MODE);
+            }
+        }
+        metrics.setSharpeRatio(sharpe);
         
         return metrics;
     }

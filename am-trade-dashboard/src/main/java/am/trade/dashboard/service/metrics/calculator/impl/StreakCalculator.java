@@ -7,9 +7,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 /**
  * Calculator for winning and losing streaks.
@@ -37,12 +40,19 @@ public class StreakCalculator implements MetricsCalculator {
             return;
         }
         
+        // Sort chronologically by exit timestamp (falling back to entry timestamp) before computing streaks
+        List<TradeDetails> sorted = trades.stream()
+                .filter(t -> t.getMetrics() != null && t.getMetrics().getProfitLoss() != null)
+                .sorted(Comparator.comparing(StreakCalculator::chronologicalTimestamp,
+                        Comparator.nullsLast(Comparator.naturalOrder())))
+                .collect(Collectors.toList());
+
         int currentWinStreak = 0;
         int currentLossStreak = 0;
         int maxWinStreak = 0;
         int maxLossStreak = 0;
         
-        for (TradeDetails trade : trades) {
+        for (TradeDetails trade : sorted) {
             if (trade.getMetrics() == null || trade.getMetrics().getProfitLoss() == null) {
                 continue;
             }
@@ -70,11 +80,13 @@ public class StreakCalculator implements MetricsCalculator {
         // Set streak metrics
         metrics.setLongestWinningStreak(maxWinStreak);
         metrics.setLongestLosingStreak(maxLossStreak);
-        
-        // Also set current streaks if needed
-        // Note: These fields would need to be added to the PerformanceMetrics class
-        // metrics.setCurrentWinStreak(currentWinStreak);
-        // metrics.setCurrentLossStreak(currentLossStreak);
+    }
+
+    private static LocalDateTime chronologicalTimestamp(TradeDetails trade) {
+        if (trade.getExitInfo() != null && trade.getExitInfo().getTimestamp() != null) {
+            return trade.getExitInfo().getTimestamp();
+        }
+        return trade.getEntryInfo() != null ? trade.getEntryInfo().getTimestamp() : null;
     }
 
     @Override

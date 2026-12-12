@@ -23,6 +23,7 @@ import am.trade.services.service.TradeProcessingService;
 import am.trade.services.cache.TradeReadSnapshotCache;
 import am.trade.services.publisher.TradeHoldingEventPublisher;
 import am.trade.common.models.TradeDetails;
+import am.trade.models.enums.TradeStatus;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -150,6 +151,27 @@ public class TradeConsumerService {
                 event.getTrades(), portfolioId, event.getUserId());
         List<TradeDetails> savedTrades = tradeDetailsService.saveAllTradeDetails(tradeDetails);
 
+        // Re-imports may produce corrected cycles for already-seen source executions.
+        // Remove superseded legacy/random-ID cycles only after the replacement rows save.
+        List<String> sourceExecutionIds = event.getTrades().stream()
+                .filter(java.util.Objects::nonNull)
+                .map(t -> t.getBasicInfo() != null ? t.getBasicInfo().getTradeId() : null)
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .collect(Collectors.toList());
+        List<String> sourceOrderIds = event.getTrades().stream()
+                .filter(java.util.Objects::nonNull)
+                .map(t -> t.getBasicInfo() != null ? t.getBasicInfo().getOrderId() : null)
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .collect(Collectors.toList());
+        if (!savedTrades.isEmpty()) {
+            tradeDetailsService.deleteSupersededImportedCycles(
+                    portfolioId, event.getUserId(), sourceExecutionIds, sourceOrderIds,
+                    savedTrades.stream().map(TradeDetails::getTradeId).filter(java.util.Objects::nonNull)
+                            .collect(Collectors.toList()));
+        }
+
         // Step 2: Run portfolio aggregation (e.g., compute net position per symbol)
         tradeProcessingService.processTradeDetails(
             savedTrades.stream().map(TradeDetails::getTradeId).collect(Collectors.toList()),
@@ -162,6 +184,9 @@ public class TradeConsumerService {
         // containing all the relevant equities.
 
         Map<String, TradeDetails> latestTradePerSymbol = savedTrades.stream()
+            // Portfolio holdings are a snapshot of current positions, not realized history.
+            .filter(t -> TradeStatus.OPEN.equals(t.getStatus()))
+            .filter(TradeConsumerService::hasOpenQuantity)
             .filter(t -> t.getSymbol() != null)
             .collect(Collectors.toMap(
                 TradeDetails::getSymbol,
@@ -179,9 +204,11 @@ public class TradeConsumerService {
 
         List<am.trade.models.kafka.EquityPosition> equities = snapshotTrades.stream()
             .map(trade -> {
-                BigDecimal quantity = trade.getEntryInfo() != null && trade.getEntryInfo().getQuantity() != null
-                    ? BigDecimal.valueOf(trade.getEntryInfo().getQuantity())
-                    : BigDecimal.ZERO;
+                int entryQuantity = trade.getEntryInfo() != null && trade.getEntryInfo().getQuantity() != null
+                    ? trade.getEntryInfo().getQuantity() : 0;
+                int exitedQuantity = trade.getExitInfo() != null && trade.getExitInfo().getQuantity() != null
+                    ? trade.getExitInfo().getQuantity() : 0;
+                BigDecimal quantity = BigDecimal.valueOf(Math.max(0, entryQuantity - exitedQuantity));
 
                 BigDecimal price = trade.getEntryInfo() != null && trade.getEntryInfo().getPrice() != null
                     ? trade.getEntryInfo().getPrice()
@@ -215,6 +242,9 @@ public class TradeConsumerService {
         try {
             am.trade.models.kafka.PortfolioSyncEvent syncEvent = am.trade.models.kafka.PortfolioSyncEvent.builder()
                 .id(portfolioId)
+                // This event is a complete holdings snapshot. REPLACE_ALL also clears
+                // stale am-portfolio holdings when every imported trade has been sold.
+                .action("REPLACE_ALL")
                 .brokerType(event.getBrokerType() != null ? event.getBrokerType().name() : "UNKNOWN")
                 .userId(event.getUserId())
                 .equities(equities)
@@ -232,5 +262,15 @@ public class TradeConsumerService {
 
         log.info("Successfully processed {} trades and notified Portfolio. portfolioId: {}",
                  savedTrades.size(), portfolioId);
+    }
+
+    private static boolean hasOpenQuantity(TradeDetails trade) {
+        if (trade.getEntryInfo() == null || trade.getEntryInfo().getQuantity() == null) {
+            return false;
+        }
+        int entryQuantity = trade.getEntryInfo().getQuantity();
+        int exitQuantity = trade.getExitInfo() != null && trade.getExitInfo().getQuantity() != null
+                ? trade.getExitInfo().getQuantity() : 0;
+        return entryQuantity > exitQuantity;
     }
 }

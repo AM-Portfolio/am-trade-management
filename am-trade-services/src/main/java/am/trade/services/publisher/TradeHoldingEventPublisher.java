@@ -7,4 +7,7 @@ import am.trade.models.kafka.PortfolioSyncEvent;
  */
 public interface TradeHoldingEventPublisher {
     void publishHoldingUpdate(PortfolioSyncEvent event);
+
+    /** Wait for broker acknowledgement and let the caller retry failures. */
+    void publishHoldingUpdateAndWait(PortfolioSyncEvent event);
 }

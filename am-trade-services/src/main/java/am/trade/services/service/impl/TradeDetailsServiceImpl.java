@@ -8,12 +8,14 @@ import am.trade.persistence.repository.TradeDetailsRepository;
 import am.trade.services.service.TradeDetailsService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -68,11 +70,47 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
     }
     
     @Override
-    public void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds) {
-        if (tradeIds.isEmpty()) return;
-        Query query = Query.query(Criteria.where("portfolioId").is(portfolioId)
-                .and("tradeId").in(tradeIds));
-        mongoTemplate.remove(query, TradeDetailsEntity.class);
+    public void deleteOwnedPortfolioTrades(String portfolioId, String userId) {
+        mongoTemplate.remove(ownedPortfolioTrades(portfolioId, userId), TradeDetailsEntity.class);
+    }
+
+    @Override
+    public void deleteSupersededImportedCycles(String portfolioId, String userId,
+            List<String> executionIds, List<String> orderIds, List<String> currentTradeIds) {
+        List<Criteria> sourceMatches = new java.util.ArrayList<>();
+        if (executionIds != null && !executionIds.isEmpty()) {
+            sourceMatches.add(Criteria.where("tradeExecutions.basicInfo.tradeId").in(executionIds));
+        }
+        if (orderIds != null && !orderIds.isEmpty()) {
+            sourceMatches.add(Criteria.where("tradeExecutions.basicInfo.orderId").in(orderIds));
+        }
+        if (portfolioId == null || userId == null || sourceMatches.isEmpty()) {
+            return;
+        }
+        Query query = Query.query(Criteria.where("userId").is(userId)
+                .and("portfolioId").is(portfolioId));
+        query.addCriteria(new Criteria().orOperator(sourceMatches.toArray(Criteria[]::new)));
+        if (currentTradeIds != null && !currentTradeIds.isEmpty()) {
+            query.addCriteria(Criteria.where("tradeId").nin(currentTradeIds));
+        }
+        var result = mongoTemplate.remove(query, TradeDetailsEntity.class);
+        if (result.getDeletedCount() > 0) {
+            log.info("Removed {} superseded imported cycles for owner={} portfolio={} (source executions={}, orders={})",
+                    result.getDeletedCount(), userId, portfolioId,
+                    executionIds == null ? 0 : executionIds.size(), orderIds == null ? 0 : orderIds.size());
+        }
+    }
+
+    @Override
+    public void unassignPortfolioTrades(String portfolioId, String userId) {
+        mongoTemplate.updateMulti(
+                ownedPortfolioTrades(portfolioId, userId),
+                new org.springframework.data.mongodb.core.query.Update().unset("portfolioId"),
+                TradeDetailsEntity.class);
+    }
+
+    private Query ownedPortfolioTrades(String portfolioId, String userId) {
+        return Query.query(Criteria.where("userId").is(userId).and("portfolioId").is(portfolioId));
     }
 
     @Override
@@ -252,6 +290,38 @@ public class TradeDetailsServiceImpl implements TradeDetailsService {
         List<TradeDetailsEntity> entities = toEntitiesReusingExistingIds(tradeDetailsList, existingIdByTradeId);
         List<TradeDetailsEntity> savedEntities = tradeDetailsRepository.saveAll(entities);
         return savedEntities.stream().map(tradeDetailsMapper::toTradeDetails).collect(Collectors.toList());
+    }
+
+    @Override
+    public void saveOmsSellTrades(List<TradeDetails> before, List<TradeDetails> after, long revision) {
+        var existingIds = before.stream().map(TradeDetails::getTradeId).collect(Collectors.toSet());
+        for (TradeDetails trade : after) {
+            if (existingIds.contains(trade.getTradeId())) {
+                // A delayed retry of an older sell cannot restore the lot's old balance.
+                var criteria = Criteria.where("tradeId").is(trade.getTradeId());
+                criteria.orOperator(Criteria.where("omsSellRevision").exists(false),
+                        Criteria.where("omsSellRevision").lt(revision));
+                mongoTemplate.updateFirst(Query.query(criteria),
+                        new Update()
+                                .set("entryInfo", trade.getEntryInfo())
+                                .set("exitInfo", trade.getExitInfo())
+                                .set("metrics", trade.getMetrics())
+                                .set("status", trade.getStatus())
+                                .set("omsSellRevision", revision), TradeDetailsEntity.class);
+            } else {
+                // New realized slices have stable IDs from the saved plan.
+                TradeDetailsEntity entity = tradeDetailsMapper.toTradeEntity(trade);
+                entity.setId(trade.getTradeId());
+                entity.setOmsSellRevision(revision);
+                try {
+                    tradeDetailsRepository.insert(entity);
+                } catch (DuplicateKeyException duplicate) {
+                    if (!tradeDetailsRepository.existsById(entity.getId())) {
+                        throw duplicate;
+                    }
+                }
+            }
+        }
     }
 
     private Map<String, String> resolveExistingIdsByTradeId(List<TradeDetails> tradeDetailsList) {

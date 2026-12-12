@@ -57,6 +57,11 @@ public class PortfolioService {
         return portfolioMapper.toModel(savedEntity);
     }
 
+    public boolean updatePortfolioValueIfPresent(PortfolioModel portfolio, java.math.BigDecimal value) {
+        return portfolioRepository.updateExistingPortfolioValue(
+                portfolio.getPortfolioId(), portfolio.getOwnerId(), value) > 0;
+    }
+
     /**
      * Find a portfolio by its business ID
      * 

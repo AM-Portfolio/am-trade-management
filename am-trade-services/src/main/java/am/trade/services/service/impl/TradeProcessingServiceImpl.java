@@ -1,6 +1,7 @@
 package am.trade.services.service.impl;
 
 import am.trade.common.models.EntryExitInfo;
+import am.trade.common.models.ExecutionInfo;
 import am.trade.common.models.PortfolioMetrics;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
@@ -30,6 +31,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -102,9 +104,16 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
                 if (existingTrades != null && !existingTrades.isEmpty()) {
                     log.info("Combining {} existing trades with {} new trades for portfolio {}",
                             existingTrades.size(), tradeIds.size(), portfolioId);
-
-                    // Add all existing trades to the set to ensure uniqueness
-                    uniqueTradeIds.addAll(existingTrades);
+                    // Portfolio tradeIds can outlive deleted/replaced import cycles. Keep
+                    // only IDs that still resolve to an owned trade record.
+                    List<TradeDetails> existingDetails = tradeDetailsService.findModelsByTradeIds(existingTrades);
+                    if (existingDetails != null) {
+                        existingDetails.stream()
+                                .filter(Objects::nonNull)
+                                .map(TradeDetails::getTradeId)
+                                .filter(Objects::nonNull)
+                                .forEach(uniqueTradeIds::add);
+                    }
                 }
             }
 
@@ -155,120 +164,52 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
         if (trades == null || trades.isEmpty()) {
             return;
         }
-
         try {
-            int winningDelta    = 0;
-            int losingDelta     = 0;
-            int breakEvenDelta  = 0;
-            int openDelta       = 0;
-            double profitDelta  = 0.0;
-            double lossDelta    = 0.0;
-
-            for (TradeDetails trade : trades) {
-                switch (trade.getStatus()) {
-                    case WIN:
-                        winningDelta++;
-                        if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
-                            profitDelta += trade.getMetrics().getProfitLoss().doubleValue();
-                        }
-                        break;
-                    case LOSS:
-                        losingDelta++;
-                        if (trade.getMetrics() != null && trade.getMetrics().getProfitLoss() != null) {
-                            lossDelta += trade.getMetrics().getProfitLoss().abs().doubleValue();
-                        }
-                        break;
-                    case BREAK_EVEN:
-                        breakEvenDelta++;
-                        break;
-                    case OPEN:
-                        openDelta++;
-                        break;
-                }
-            }
-
-            applyAtomicPortfolioUpdate(
-                portfolioId,
-                trades.size(),
-                winningDelta, losingDelta, breakEvenDelta, openDelta,
-                profitDelta, lossDelta
-            );
+            applyTradeChanges(portfolioId, List.of(), trades, null);
         } catch (Exception e) {
-            log.error("Error applying trades delta asynchronously for portfolio {}: {}", portfolioId, e.getMessage(), e);
+            log.error("Error applying trades delta asynchronously for portfolio {}", portfolioId, e);
         }
     }
 
     @Override
     @org.springframework.scheduling.annotation.Async
     public void applyTradeUpdateDelta(TradeDetails oldTrade, TradeDetails newTrade, String portfolioId, String userId) {
-        if (newTrade == null) return;
-
-        try {
-            // Compute net deltas by reversing the old trade and applying the new trade.
-            // A null oldTrade means this is a brand-new trade being added.
-            int totalTradesDelta  = (oldTrade == null) ? 1 : 0;
-            int winningDelta      = 0;
-            int losingDelta       = 0;
-            int breakEvenDelta    = 0;
-            int openDelta         = 0;
-            double profitDelta    = 0.0;
-            double lossDelta      = 0.0;
-
-            // Reverse old trade contribution
-            if (oldTrade != null) {
-                switch (oldTrade.getStatus()) {
-                    case WIN:
-                        winningDelta--;
-                        if (oldTrade.getMetrics() != null && oldTrade.getMetrics().getProfitLoss() != null) {
-                            profitDelta -= oldTrade.getMetrics().getProfitLoss().doubleValue();
-                        }
-                        break;
-                    case LOSS:
-                        losingDelta--;
-                        if (oldTrade.getMetrics() != null && oldTrade.getMetrics().getProfitLoss() != null) {
-                            lossDelta -= oldTrade.getMetrics().getProfitLoss().abs().doubleValue();
-                        }
-                        break;
-                    case BREAK_EVEN:
-                        breakEvenDelta--;
-                        break;
-                    case OPEN:
-                        openDelta--;
-                        break;
-                }
-            }
-
-            // Apply new trade contribution
-            switch (newTrade.getStatus()) {
-                case WIN:
-                    winningDelta++;
-                    if (newTrade.getMetrics() != null && newTrade.getMetrics().getProfitLoss() != null) {
-                        profitDelta += newTrade.getMetrics().getProfitLoss().doubleValue();
-                    }
-                    break;
-                case LOSS:
-                    losingDelta++;
-                    if (newTrade.getMetrics() != null && newTrade.getMetrics().getProfitLoss() != null) {
-                        lossDelta += newTrade.getMetrics().getProfitLoss().abs().doubleValue();
-                    }
-                    break;
-                case BREAK_EVEN:
-                    breakEvenDelta++;
-                    break;
-                case OPEN:
-                    openDelta++;
-                    break;
-            }
-
-            applyAtomicPortfolioUpdate(
-                portfolioId,
-                totalTradesDelta,
-                winningDelta, losingDelta, breakEvenDelta, openDelta,
-                profitDelta, lossDelta
-            );
-        } catch (Exception e) {
-            log.error("Error applying trade update delta asynchronously for portfolio {}: {}", portfolioId, e.getMessage(), e);
+        if (newTrade == null) {
+            return;
         }
+        try {
+            applyTradeChanges(portfolioId, oldTrade == null ? List.of() : List.of(oldTrade), List.of(newTrade), null);
+        } catch (Exception e) {
+            log.error("Error applying trade update delta asynchronously for portfolio {}", portfolioId, e);
+        }
+    }
+
+    @Override
+    public void applyOmsSellTradeChanges(
+            String portfolioId, List<TradeDetails> before, List<TradeDetails> after, long revision) {
+        applyTradeChanges(portfolioId, before, after, revision);
+    }
+
+    private void applyTradeChanges(
+            String portfolioId, List<TradeDetails> before, List<TradeDetails> after, Long sellRevision) {
+        var counts = new java.util.EnumMap<TradeStatus, Integer>(TradeStatus.class);
+        before.forEach(trade -> counts.merge(trade.getStatus(), -1, Integer::sum));
+        after.forEach(trade -> counts.merge(trade.getStatus(), 1, Integer::sum));
+        applyAtomicPortfolioUpdate(
+                portfolioId, after.size() - before.size(),
+                counts.getOrDefault(TradeStatus.WIN, 0), counts.getOrDefault(TradeStatus.LOSS, 0),
+                counts.getOrDefault(TradeStatus.BREAK_EVEN, 0), counts.getOrDefault(TradeStatus.OPEN, 0),
+                sumProfitLoss(after, TradeStatus.WIN).subtract(sumProfitLoss(before, TradeStatus.WIN)),
+                sumProfitLoss(after, TradeStatus.LOSS).subtract(sumProfitLoss(before, TradeStatus.LOSS)), sellRevision);
+    }
+
+    private static BigDecimal sumProfitLoss(List<TradeDetails> trades, TradeStatus status) {
+        return trades.stream()
+                .filter(trade -> trade.getStatus() == status && trade.getMetrics() != null)
+                .map(trade -> trade.getMetrics().getProfitLoss())
+                .filter(java.util.Objects::nonNull)
+                .map(pnl -> status == TradeStatus.LOSS ? pnl.abs() : pnl)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
     /**
@@ -283,8 +224,12 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             String portfolioId,
             int totalTradesDelta,
             int winningDelta, int losingDelta, int breakEvenDelta, int openDelta,
-            double profitDelta, double lossDelta) {
+            BigDecimal profitDelta, BigDecimal lossDelta, Long sellRevision) {
 
+        // Older BigDecimal fields written by the mapper can be BSON strings.
+        String totalProfit = decimalOrZero("$metrics.totalProfit");
+        String totalLoss = decimalOrZero("$metrics.totalLoss");
+        String currentCapital = decimalOrZero("$currentCapital");
         // Use $ifNull throughout so the pipeline is safe even if metrics sub-document
         // or any of its fields are missing (first-time population).
         AggregationUpdate update = AggregationUpdate.update()
@@ -301,8 +246,8 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
                     "    losingTrades:   { $add: [{ $ifNull: ['$metrics.losingTrades',  0] }, " + losingDelta      + "] }," +
                     "    breakEvenTrades:{ $add: [{ $ifNull: ['$metrics.breakEvenTrades',0]}, " + breakEvenDelta   + "] }," +
                     "    openPositions:  { $add: [{ $ifNull: ['$metrics.openPositions', 0] }, " + openDelta        + "] }," +
-                    "    totalProfit:    { $add: [{ $ifNull: ['$metrics.totalProfit',   0] }, " + profitDelta      + "] }," +
-                    "    totalLoss:      { $add: [{ $ifNull: ['$metrics.totalLoss',     0] }, " + lossDelta        + "] }" +
+                    "    totalProfit:    { $add: [" + totalProfit + ", { $toDecimal: '" + profitDelta.toPlainString() + "' }] }," +
+                    "    totalLoss:      { $add: [" + totalLoss + ", { $toDecimal: '" + lossDelta.toPlainString() + "' }] }" +
                     "  }" +
                     "] }"
                 )
@@ -316,8 +261,8 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             // Stage 3: derive netProfitLossPercentage (guard against zero capital)
             .set(SetOperation.set("metrics.netProfitLossPercentage").toValue(
                 org.bson.Document.parse(
-                    "{ $cond: { if: { $gt: [{ $ifNull: ['$currentCapital', 0] }, 0] }," +
-                    "  then: { $multiply: [{ $divide: ['$metrics.netProfitLoss', '$currentCapital'] }, 100] }," +
+                    "{ $cond: { if: { $gt: [" + currentCapital + ", 0] }," +
+                    "  then: { $multiply: [{ $divide: ['$metrics.netProfitLoss', " + currentCapital + "] }, 100] }," +
                     "  else: 0 } }"
                 )
             ))
@@ -340,11 +285,17 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             ))
             .set(SetOperation.set("lastUpdatedDate").toValue(LocalDateTime.now()));
 
-        mongoTemplate.updateFirst(
-            Query.query(Criteria.where("portfolioId").is(portfolioId)),
-            update,
-            PortfolioEntity.class
-        );
+        Criteria criteria = Criteria.where("portfolioId").is(portfolioId);
+        if (sellRevision != null) {
+            criteria.orOperator(Criteria.where("omsSellRevision").exists(false),
+                    Criteria.where("omsSellRevision").lt(sellRevision));
+            update.set(SetOperation.set("omsSellRevision").toValue(sellRevision));
+        }
+        mongoTemplate.updateFirst(Query.query(criteria), update, PortfolioEntity.class);
+    }
+
+    private static String decimalOrZero(String field) {
+        return "{ $convert: { input: '" + field + "', to: 'decimal', onNull: 0 } }";
     }
 
     private PortfolioModel processTradeDetailsAndGetPortfolio(List<String> tradeIds, String portfolioId, String userId) {
@@ -414,13 +365,19 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
                     trade.getExitInfo(),
                     trade.getTradePositionType()
                 );
-                trade.setMetrics(freshMetrics);
-                tradesToUpdate.add(trade);
-                log.info("Recalculated metrics for {} trade {}: P&L={}, P&L%={}",
-                    trade.getStatus(),
-                    trade.getTradeId(),
-                    freshMetrics.getProfitLoss(),
-                    freshMetrics.getProfitLossPercentage());
+                if (freshMetrics != null) {
+                    trade.setMetrics(freshMetrics);
+                    tradesToUpdate.add(trade);
+                    log.info("Recalculated metrics for {} trade {}: P&L={}, P&L%={}",
+                        trade.getStatus(),
+                        trade.getTradeId(),
+                        freshMetrics.getProfitLoss(),
+                        freshMetrics.getProfitLossPercentage());
+                } else {
+                    log.warn("Skipped metric recalculation for incomplete {} trade {} (missing entry/exit price or quantity)",
+                        trade.getStatus(),
+                        trade.getTradeId());
+                }
             }
         }
         
@@ -438,6 +395,7 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
         BigDecimal totalProfit = BigDecimal.ZERO;
         BigDecimal totalLoss = BigDecimal.ZERO;
         BigDecimal totalValue = BigDecimal.ZERO;
+        BigDecimal totalTradeCapital = BigDecimal.ZERO;
         
         // Process each trade to calculate portfolio metrics
         for (TradeDetails trade : tradeDetails) {
@@ -464,7 +422,11 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             }
             
             // Position value: prefer cost basis; when unknown (email demat) use live or import mark.
-            totalValue = totalValue.add(resolvePositionMarketOrCostValue(trade));
+            BigDecimal positionValue = resolvePositionMarketOrCostValue(trade);
+            totalTradeCapital = totalTradeCapital.add(positionValue);
+            if (trade.getStatus() == TradeStatus.OPEN) {
+                totalValue = totalValue.add(positionValue);
+            }
         }
         
         // Calculate win rate and loss rate
@@ -491,8 +453,8 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
         BigDecimal netProfitLoss = totalProfit.subtract(totalLoss);
         
         // Calculate net profit/loss percentage
-        BigDecimal netProfitLossPercentage = totalValue.compareTo(BigDecimal.ZERO) > 0
-                ? netProfitLoss.divide(totalValue, DECIMAL_SCALE, ROUNDING_MODE).multiply(BigDecimal.valueOf(100))
+        BigDecimal netProfitLossPercentage = totalTradeCapital.signum() > 0
+                ? netProfitLoss.divide(totalTradeCapital, DECIMAL_SCALE, ROUNDING_MODE).multiply(BigDecimal.valueOf(100))
                 : BigDecimal.ZERO;
         
         // Calculate expectancy
@@ -582,7 +544,7 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
 
                     // Build the complete trade model
                     TradeDetails tradeDetails = TradeDetails.builder()
-                            .tradeId(UUID.randomUUID().toString()) // Generate a unique ID for the trade
+                            .tradeId(stableCycleId(portfolioId, symbol, tradePositionType, tradeCycle))
                             .portfolioId(portfolioId)
                             .userId(userId)
                             .symbol(symbol)
@@ -785,92 +747,108 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
     }
     
     /**
-     * Calculate trade metrics based on entry and exit information
+     * Calculate trade metrics based on entry and exit information.
+     * Returns null when entry or exit is missing (unsold/open positions must not
+     * carry a synthetic 0 realized P&L that distorts win rate and averages).
      */
     private TradeMetrics calculateTradeMetrics(
-        EntryExitInfo entryInfo, 
+        EntryExitInfo entryInfo,
         EntryExitInfo exitInfo,
+        TradePositionType tradePositionType) {
+        return computeRealizedTradeMetrics(entryInfo, exitInfo, tradePositionType);
+    }
+
+    /** Rebuilds realized metrics from the recorded exit for analytics. */
+    public static TradeDetails populateRealizedTradeMetrics(TradeDetails trade) {
+        if (trade == null || !trade.isClosedRealizedTrade()) {
+            return trade;
+        }
+        TradeMetrics computed = computeRealizedTradeMetrics(
+                trade.getEntryInfo(), trade.getExitInfo(), trade.getTradePositionType());
+        trade.setMetrics(computed);
+        if (computed != null && trade.getStatus() != TradeStatus.OPEN) {
+            int sign = computed.getProfitLoss().signum();
+            trade.setStatus(sign > 0 ? TradeStatus.WIN : sign < 0 ? TradeStatus.LOSS : TradeStatus.BREAK_EVEN);
+        }
+        return trade;
+    }
+
+    /**
+     * Authoritative server-side calculation of realized P&amp;L, return %, and holding time
+     * for closed trades. Returns {@code null} for open/unsold positions.
+     */
+    public static TradeMetrics computeRealizedTradeMetrics(
+            EntryExitInfo entryInfo,
+            EntryExitInfo exitInfo,
             TradePositionType tradePositionType) {
-        
-        // If position is still open (no exit) or entry missing, return basic metrics
-        if (entryInfo == null || exitInfo == null) {
-            return TradeMetrics.builder()
-                    .profitLoss(BigDecimal.ZERO)
-                    .profitLossPercentage(BigDecimal.ZERO)
-                    .returnOnEquity(BigDecimal.ZERO)
-                    .build();
+
+        if (entryInfo == null || exitInfo == null
+                || entryInfo.getPrice() == null || exitInfo.getPrice() == null) {
+            return null;
         }
-        
-        if (entryInfo.getPrice() == null || exitInfo.getPrice() == null) {
-            return TradeMetrics.builder()
-                    .profitLoss(BigDecimal.ZERO)
-                    .profitLossPercentage(BigDecimal.ZERO)
-                    .returnOnEquity(BigDecimal.ZERO)
-                    .build();
+
+        int entryQty = entryInfo.getQuantity() != null ? entryInfo.getQuantity() : 0;
+        int exitQty = exitInfo.getQuantity() != null ? exitInfo.getQuantity() : 0;
+        int realizedQty = exitQty > 0
+                ? (entryQty > 0 ? Math.min(exitQty, entryQty) : exitQty)
+                : entryQty;
+        if (realizedQty <= 0) {
+            return null;
         }
-        
-        // Calculate profit/loss
+
+        BigDecimal qtyBd = BigDecimal.valueOf(realizedQty);
         BigDecimal profitLoss;
-        if (tradePositionType == TradePositionType.LONG) {
-            // For LONG positions: (exitPrice - entryPrice) * quantity
-            profitLoss = exitInfo.getPrice()
-                    .subtract(entryInfo.getPrice())
-                    .multiply(BigDecimal.valueOf(entryInfo.getQuantity() != null ? entryInfo.getQuantity() : 0));
+        if (tradePositionType == TradePositionType.SHORT) {
+            profitLoss = entryInfo.getPrice().subtract(exitInfo.getPrice()).multiply(qtyBd);
         } else {
-            // For SHORT positions: (entryPrice - exitPrice) * quantity
-            profitLoss = entryInfo.getPrice()
-                    .subtract(exitInfo.getPrice())
-                    .multiply(BigDecimal.valueOf(entryInfo.getQuantity() != null ? entryInfo.getQuantity() : 0));
+            profitLoss = exitInfo.getPrice().subtract(entryInfo.getPrice()).multiply(qtyBd);
         }
-        
-        // Subtract fees — guard against null if the user didn't fill in fees
-        BigDecimal entryFees  = entryInfo.getFees()  != null ? entryInfo.getFees()  : BigDecimal.ZERO;
-        BigDecimal exitFees   = exitInfo.getFees()   != null ? exitInfo.getFees()   : BigDecimal.ZERO;
-        BigDecimal totalFees  = entryFees.add(exitFees);
-        profitLoss = profitLoss.subtract(totalFees);
-        
-        // Calculate profit/loss percentage — guard against null totalValue
-        BigDecimal initialInvestment = entryInfo.getTotalValue() != null ? entryInfo.getTotalValue() : BigDecimal.ZERO;
-        
-        // Compute initialInvestment if not provided but price and quantity are available
-        if (initialInvestment.compareTo(BigDecimal.ZERO) == 0 && entryInfo.getPrice() != null && entryInfo.getQuantity() != null) {
-            initialInvestment = entryInfo.getPrice().multiply(BigDecimal.valueOf(entryInfo.getQuantity()));
+
+        // Subtract fees (proportional entry fees if partially exited)
+        BigDecimal entryFees = entryInfo.getFees() != null ? entryInfo.getFees() : BigDecimal.ZERO;
+        if (entryQty > 0 && realizedQty < entryQty) {
+            entryFees = entryFees.multiply(qtyBd)
+                    .divide(BigDecimal.valueOf(entryQty), DECIMAL_SCALE, ROUNDING_MODE);
         }
-        
+        BigDecimal exitFees = exitInfo.getFees() != null ? exitInfo.getFees() : BigDecimal.ZERO;
+        profitLoss = profitLoss.subtract(entryFees.add(exitFees));
+
+        BigDecimal initialInvestment = entryInfo.getPrice().multiply(qtyBd);
+        if (entryInfo.getTotalValue() != null && entryInfo.getTotalValue().compareTo(BigDecimal.ZERO) > 0
+                && (entryQty <= 0 || realizedQty == entryQty)) {
+            initialInvestment = entryInfo.getTotalValue();
+        }
+
         BigDecimal profitLossPercentage = initialInvestment.compareTo(BigDecimal.ZERO) > 0
-                ? profitLoss.divide(initialInvestment, DECIMAL_SCALE, ROUNDING_MODE).multiply(BigDecimal.valueOf(100))
+                ? profitLoss.divide(initialInvestment, DECIMAL_SCALE, ROUNDING_MODE)
+                        .multiply(BigDecimal.valueOf(100))
                 : BigDecimal.ZERO;
-        
-        // Calculate return on equity (assuming 100% margin for simplicity)
+
         BigDecimal returnOnEquity = profitLossPercentage;
-        
-        // Calculate holding time
+
         long holdingTimeDays = 0;
         long holdingTimeHours = 0;
         long holdingTimeMinutes = 0;
-        
+
         if (entryInfo.getTimestamp() != null && exitInfo.getTimestamp() != null) {
             Duration holdingTime = Duration.between(entryInfo.getTimestamp(), exitInfo.getTimestamp());
-            holdingTimeDays = holdingTime.toDays();
-            holdingTimeHours = holdingTime.toHours() % 24;
-            holdingTimeMinutes = holdingTime.toMinutes() % 60;
+            if (!holdingTime.isNegative()) {
+                holdingTimeDays = holdingTime.toDays();
+                holdingTimeHours = holdingTime.toHours() % 24;
+                holdingTimeMinutes = holdingTime.toMinutes() % 60;
+            }
         }
-        
-        // Mock calculations for risk/reward since stop-loss/take-profit are not available via EntryExitInfo yet.
-        // Assuming a standard 2% risk on the initial investment.
-        BigDecimal riskAmount = initialInvestment.multiply(new BigDecimal("0.02")).setScale(DECIMAL_SCALE, ROUNDING_MODE);
-        
-        // Default reward amount is either the actual profit (if profitable) or a 1:2 standard ratio
+
+        BigDecimal riskAmount = initialInvestment.multiply(new BigDecimal("0.02"))
+                .setScale(DECIMAL_SCALE, ROUNDING_MODE);
         BigDecimal calculatedReward = riskAmount.multiply(new BigDecimal("2.0"));
-        BigDecimal rewardAmount = profitLoss.compareTo(BigDecimal.ZERO) > 0 
-                ? profitLoss.max(calculatedReward) 
+        BigDecimal rewardAmount = profitLoss.compareTo(BigDecimal.ZERO) > 0
+                ? profitLoss.max(calculatedReward)
                 : calculatedReward;
-        
-        // Calculate risk/reward ratio (defaulting to 1.0 if risk is 0 to avoid division by zero)
         BigDecimal riskRewardRatio = riskAmount.compareTo(BigDecimal.ZERO) > 0
                 ? rewardAmount.divide(riskAmount, DECIMAL_SCALE, ROUNDING_MODE)
                 : BigDecimal.ONE;
-        
+
         return TradeMetrics.builder()
                 .profitLoss(profitLoss)
                 .profitLossPercentage(profitLossPercentage)
@@ -891,52 +869,109 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
      * Identifies separate trade cycles (buy-sell cycles) within the same symbol.
      * For example, if you buy 50, sell 50, then buy 10, sell 10, this should be treated as two separate trades.
      */
-    private List<List<TradeModel>> identifyTradeCycles(List<TradeModel> sortedTrades) {
+    List<List<TradeModel>> identifyTradeCycles(List<TradeModel> sortedTrades) {
         List<List<TradeModel>> tradeCycles = new ArrayList<>();
-        if (sortedTrades.isEmpty()) {
+        if (sortedTrades == null || sortedTrades.isEmpty()) {
             return tradeCycles;
         }
-        
-        // Determine if the overall position is LONG or SHORT based on the first trade
-        TradeModel firstTrade = sortedTrades.get(0);
-        TradePositionType positionType = determineTradeType(firstTrade);
-        
-        // Track the current position size
-        int currentPosition = 0;
+
+        // Signed position is positive for long and negative for short. Each fill is
+        // split at zero when it closes one side and opens the other.
+        long currentPosition = 0;
         List<TradeModel> currentCycle = new ArrayList<>();
-        
         for (TradeModel trade : sortedTrades) {
-            TradeType tradeType = trade.getBasicInfo().getTradeType();
-            int quantity = trade.getExecutionInfo().getQuantity() != null ? trade.getExecutionInfo().getQuantity() : 0;
-            
-            // Add the trade to the current cycle
-            currentCycle.add(trade);
-            
-            // Update position size based on trade type
-            if ((positionType == TradePositionType.LONG && tradeType == TradeType.BUY) ||
-                (positionType == TradePositionType.SHORT && tradeType == TradeType.SELL)) {
-                // Increasing position
-                currentPosition += quantity;
-            } else {
-                // Decreasing position
-                currentPosition -= quantity;
+            if (trade == null || trade.getBasicInfo() == null || trade.getExecutionInfo() == null
+                    || trade.getBasicInfo().getTradeType() == null
+                    || trade.getExecutionInfo().getQuantity() == null
+                    || trade.getExecutionInfo().getQuantity() <= 0) {
+                continue;
             }
-            
-            // If position is completely closed (back to zero) or flipped negative, end the current cycle
-            if (currentPosition <= 0 && !currentCycle.isEmpty()) {
+            TradeType tradeType = trade.getBasicInfo().getTradeType();
+            long signedQuantity = trade.getExecutionInfo().getQuantity().longValue()
+                    * (tradeType == TradeType.BUY ? 1L : -1L);
+
+            if (currentPosition == 0 || Long.signum(currentPosition) == Long.signum(signedQuantity)) {
+                currentCycle.add(trade);
+                currentPosition += signedQuantity;
+                continue;
+            }
+
+            long closeQuantity = Math.min(Math.abs(currentPosition), Math.abs(signedQuantity));
+            currentCycle.add(withQuantity(trade, Math.toIntExact(closeQuantity)));
+            currentPosition += Long.signum(signedQuantity) * closeQuantity;
+
+            if (currentPosition == 0) {
                 tradeCycles.add(new ArrayList<>(currentCycle));
                 currentCycle.clear();
-                // Reset position to track the flipped position if it went negative
-                currentPosition = Math.abs(currentPosition);
+            }
+
+            long openingQuantity = Math.abs(signedQuantity) - closeQuantity;
+            if (openingQuantity > 0) {
+                // The remainder of a reversal fill opens a new cycle on the opposite side.
+                currentCycle.add(withQuantity(trade, Math.toIntExact(openingQuantity)));
+                currentPosition = Long.signum(signedQuantity) * openingQuantity;
             }
         }
-        
-        // If there's an open position left, add it as the final cycle
+
         if (!currentCycle.isEmpty()) {
-            tradeCycles.add(currentCycle);
+            tradeCycles.add(new ArrayList<>(currentCycle));
         }
-        
         return tradeCycles;
+    }
+
+    private static TradeModel withQuantity(TradeModel original, int quantity) {
+        int originalQuantity = original.getExecutionInfo().getQuantity();
+        BigDecimal fraction = BigDecimal.valueOf(quantity)
+                .divide(BigDecimal.valueOf(originalQuantity), 12, RoundingMode.HALF_UP);
+        TradeModel.Charges charges = original.getCharges();
+        TradeModel.Financials financials = original.getFinancials();
+        return TradeModel.builder()
+                .basicInfo(original.getBasicInfo())
+                .instrumentInfo(original.getInstrumentInfo())
+                .fnoInfo(original.getFnoInfo())
+                .executionInfo(ExecutionInfo.builder()
+                        .tradeType(original.getExecutionInfo().getTradeType())
+                        .auction(original.getExecutionInfo().getAuction())
+                        .quantity(quantity)
+                        .price(original.getExecutionInfo().getPrice())
+                        .lotSize(original.getExecutionInfo().getLotSize())
+                        .orderType(original.getExecutionInfo().getOrderType())
+                        .build())
+                .charges(charges == null ? null : TradeModel.Charges.builder()
+                        .brokerage(scale(charges.getBrokerage(), fraction))
+                        .stt(scale(charges.getStt(), fraction))
+                        .transactionCharges(scale(charges.getTransactionCharges(), fraction))
+                        .stampDuty(scale(charges.getStampDuty(), fraction))
+                        .sebiCharges(scale(charges.getSebiCharges(), fraction))
+                        .gst(scale(charges.getGst(), fraction))
+                        .totalTaxes(scale(charges.getTotalTaxes(), fraction))
+                        .build())
+                .financials(financials == null ? null : TradeModel.Financials.builder()
+                        .turnover(scale(financials.getTurnover(), fraction))
+                        .netAmount(scale(financials.getNetAmount(), fraction))
+                        .build())
+                .build();
+    }
+
+    private static BigDecimal scale(BigDecimal value, BigDecimal fraction) {
+        return value == null ? null : value.multiply(fraction);
+    }
+
+    private static String stableCycleId(String portfolioId, String symbol, TradePositionType positionType,
+            List<TradeModel> cycle) {
+        StringBuilder identity = new StringBuilder(String.valueOf(portfolioId)).append('|')
+                .append(symbol == null ? "" : symbol.toUpperCase()).append('|').append(positionType);
+        for (int index = 0; index < cycle.size(); index++) {
+            TradeModel execution = cycle.get(index);
+            var basic = execution.getBasicInfo();
+            var details = execution.getExecutionInfo();
+            identity.append('|').append(basic.getTradeId() == null || basic.getTradeId().isBlank()
+                    ? String.valueOf(basic.getOrderExecutionTime()) + ':' + basic.getOrderId()
+                    : basic.getTradeId())
+                    .append('#').append(index).append(':').append(details.getTradeType()).append(':').append(details.getQuantity())
+                    .append(':').append(details.getPrice());
+        }
+        return UUID.nameUUIDFromBytes(identity.toString().getBytes(StandardCharsets.UTF_8)).toString();
     }
     
     private TradeStatus determineTradeStatus(
@@ -954,6 +989,10 @@ public class TradeProcessingServiceImpl implements TradeProcessingService {
             return TradeStatus.OPEN; // Partially closed position
         }
         
+        if (metrics == null || metrics.getProfitLoss() == null) {
+            return TradeStatus.OPEN;
+        }
+
         // Determine if it's a win, loss, or break-even
         if (metrics.getProfitLoss().compareTo(BigDecimal.ZERO) > 0) {
             return TradeStatus.WIN;

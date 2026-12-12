@@ -1,5 +1,6 @@
 package am.trade.api.client;
 
+import am.trade.exceptions.TradeException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -58,6 +59,14 @@ public class AmPortfolioDeleteClient {
      * @throws IllegalStateException if the call fails for any other reason
      */
     public boolean deleteBrokerPortfolio(String portfolioId, String ownerId) {
+        return deletePortfolio(portfolioId, ownerId, false);
+    }
+
+    public boolean deleteLegacyPortfolio(String name, String ownerId) {
+        return deletePortfolio(name, ownerId, true);
+    }
+
+    private boolean deletePortfolio(String portfolioId, String ownerId, boolean legacyName) {
         if (portfolioId == null || portfolioId.isBlank()) {
             throw new IllegalArgumentException("portfolioId required");
         }
@@ -73,26 +82,33 @@ public class AmPortfolioDeleteClient {
                     "app.jwt.internal-secret is unset - cannot sync-delete portfolio-only book on am-portfolio");
         }
 
-        String url = UriComponentsBuilder
-                .fromUriString(baseUrl + "/v1/portfolios/internal/" + portfolioId)
-                .queryParam("ownerId", ownerId)
-                .toUriString();
+        UriComponentsBuilder url = UriComponentsBuilder
+                .fromUriString(baseUrl + "/v1/portfolios/internal")
+                .pathSegment(legacyName ? "legacy-name" : "{id}")
+                .queryParam("ownerId", "{owner}");
+        if (legacyName) {
+            url.queryParam("name", "{id}");
+        }
 
         HttpHeaders headers = new HttpHeaders();
         headers.set("X-Internal-Secret", internalSecret);
 
         try {
             ResponseEntity<Void> response = restTemplate.exchange(
-                    url, HttpMethod.DELETE, new HttpEntity<>(headers), Void.class);
+                    url.encode().buildAndExpand(java.util.Map.of("owner", ownerId, "id", portfolioId)).toUri(),
+                    HttpMethod.DELETE, new HttpEntity<>(headers), Void.class);
             int code = response.getStatusCode().value();
             log.info("am-portfolio internal delete portfolioId={} ownerId={} status={}",
                     portfolioId, ownerId, code);
             return response.getStatusCode().is2xxSuccessful();
         } catch (HttpStatusCodeException e) {
-            if (e.getStatusCode() == HttpStatus.NOT_FOUND
-                    || e.getStatusCode().value() == 404) {
+            if (!legacyName && e.getStatusCode().value() == 404) {
                 log.info("am-portfolio already missing portfolioId={} ownerId={}", portfolioId, ownerId);
                 return true;
+            }
+            if (legacyName && e.getStatusCode() == HttpStatus.CONFLICT) {
+                throw new TradeException("More than one Portfolio record matches this name",
+                        e, HttpStatus.CONFLICT);
             }
             log.error("am-portfolio internal delete failed portfolioId={} status={} body={}",
                     portfolioId, e.getStatusCode().value(), e.getResponseBodyAsString());

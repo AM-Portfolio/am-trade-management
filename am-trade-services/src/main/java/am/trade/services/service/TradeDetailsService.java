@@ -23,7 +23,13 @@ public interface TradeDetailsService {
     
     void deleteByTradeId(String tradeId);
 
-    void deletePortfolioTradeSnapshot(String portfolioId, List<String> tradeIds);
+    void deleteOwnedPortfolioTrades(String portfolioId, String userId);
+
+    /** Remove previously imported cycles that contain any source execution in a re-import. */
+    void deleteSupersededImportedCycles(String portfolioId, String userId,
+            List<String> executionIds, List<String> orderIds, List<String> currentTradeIds);
+
+    void unassignPortfolioTrades(String portfolioId, String userId);
     
     void deleteByPortfolioId(String portfolioId);
     
@@ -74,6 +80,8 @@ public interface TradeDetailsService {
      * @return The list of saved trade details models with any generated IDs
      */
     List<TradeDetails> saveAllTradeDetails(List<TradeDetails> tradeDetailsList);
+
+    void saveOmsSellTrades(List<TradeDetails> before, List<TradeDetails> after, long revision);
 
     Page<TradeDetails> findByFilters(
             String userId,

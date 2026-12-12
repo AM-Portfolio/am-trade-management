@@ -3,6 +3,7 @@ package am.trade.kafka.service;
 import am.trade.common.models.EntryExitInfo;
 import am.trade.common.models.PortfolioModel;
 import am.trade.common.models.TradeDetails;
+import am.trade.common.models.TradeMetrics;
 import am.trade.kafka.model.OmsFillEvent;
 import am.trade.models.enums.TradePositionType;
 import am.trade.models.enums.TradeStatus;
@@ -14,9 +15,14 @@ import am.trade.services.service.PortfolioPersistenceService;
 import am.trade.services.service.PortfolioSyncInstrumentResolver;
 import am.trade.services.service.TradeDetailsService;
 import am.trade.services.service.TradeProcessingService;
+import am.trade.services.service.impl.TradeProcessingServiceImpl;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -37,14 +43,11 @@ public class OmsFillJournalService {
     private final TradeHoldingEventPublisher tradeHoldingEventPublisher;
     private final PortfolioSyncInstrumentResolver portfolioSyncInstrumentResolver;
     private final CacheManager cacheManager;
+    private final OmsSellJournal sellJournal;
 
     @CacheEvict(cacheNames = {"analyticsCache", "portfolioSummary", "tradeSummaryCache"}, allEntries = true)
     public void apply(OmsFillEvent fill) {
         if (fill == null || fill.getOrderId() == null || fill.getId() == null) {
-            return;
-        }
-        if (tradeDetailsService.findBySourceOrderId(fill.getOrderId()).isPresent()) {
-            log.info("Skipping replayed fill sourceOrderId={}", fill.getOrderId());
             return;
         }
         PortfolioModel portfolio = portfolioPersistenceService.findByPortfolioId(fill.getId()).orElse(null);
@@ -54,8 +57,10 @@ public class OmsFillJournalService {
         }
         String action = fill.getAction() == null ? "BUY" : fill.getAction().toUpperCase();
         if ("SELL".equals(action)) {
-            applySell(fill, portfolio);
-        } else {
+            String receiptId = UUID.nameUUIDFromBytes(
+                    ("oms-sell:" + fill.getId() + ":" + fill.getOrderId()).getBytes(StandardCharsets.UTF_8)).toString();
+            sellJournal.apply(fill.getId(), receiptId, () -> planSell(fill, portfolio, receiptId));
+        } else if (tradeDetailsService.findBySourceOrderId(fill.getOrderId()).isEmpty()) {
             applyBuy(fill, portfolio);
         }
         TradeReadSnapshotCache.invalidateUser(cacheManager, fill.getOwnerId());
@@ -80,98 +85,177 @@ public class OmsFillJournalService {
                         .totalValue(price.multiply(BigDecimal.valueOf(qty)))
                         .build())
                 .build();
-        persistAndSync(trade, "BUY");
+        persistBuy(trade, portfolio);
     }
 
-    private void applySell(OmsFillEvent fill, PortfolioModel portfolio) {
+    private OmsSellJournal.Plan planSell(OmsFillEvent fill, PortfolioModel portfolio, String eventId) {
         int remaining = qty(fill);
         BigDecimal fillPrice = price(fill);
-        List<TradeDetails> opens = tradeDetailsService.findModelsByPortfolioIdAndSymbol(fill.getId(), fill.getSymbol())
-                .stream()
-                .filter(t -> TradeStatus.OPEN.equals(t.getStatus()))
-                .sorted(Comparator.comparing(t -> t.getEntryInfo() != null && t.getEntryInfo().getTimestamp() != null
-                        ? t.getEntryInfo().getTimestamp() : LocalDateTime.MIN))
+        LocalDateTime sellTs = ts(fill.getTimestamp());
+        List<TradeDetails> opens = tradeDetailsService
+                .findModelsByUserIdAndPortfolioIdAndSymbolInIgnoreCase(
+                        fill.getOwnerId(), fill.getId(), List.of(fill.getSymbol())).stream()
+                .filter(t -> t.getStatus() == TradeStatus.OPEN)
+                .sorted(Comparator.comparing((TradeDetails t) -> t.getEntryInfo() != null
+                                && t.getEntryInfo().getTimestamp() != null
+                                ? t.getEntryInfo().getTimestamp() : LocalDateTime.MIN)
+                        .thenComparing(TradeDetails::getTradeId))
                 .toList();
+        List<TradeDetails> before = new ArrayList<>();
+        List<TradeDetails> after = new ArrayList<>();
+        TradeDetails lastSale = null;
+        BigDecimal realizedProfit = BigDecimal.ZERO;
         for (TradeDetails open : opens) {
             if (remaining <= 0) {
                 break;
             }
-            int entryQty = open.getEntryInfo() != null && open.getEntryInfo().getQuantity() != null
-                    ? open.getEntryInfo().getQuantity() : 0;
-            int exited = open.getExitInfo() != null && open.getExitInfo().getQuantity() != null
-                    ? open.getExitInfo().getQuantity() : 0;
+            EntryExitInfo entry = open.getEntryInfo();
+            EntryExitInfo legacyExit = open.getExitInfo();
+            int entryQty = entry != null && entry.getQuantity() != null ? entry.getQuantity() : 0;
+            int exited = legacyExit != null && legacyExit.getQuantity() != null ? legacyExit.getQuantity() : 0;
             int openQty = entryQty - exited;
             if (openQty <= 0) {
                 continue;
             }
+
             int take = Math.min(remaining, openQty);
-            int newExited = exited + take;
-            BigDecimal prevPx = open.getExitInfo() != null && open.getExitInfo().getPrice() != null
-                    ? open.getExitInfo().getPrice() : BigDecimal.ZERO;
-            BigDecimal newPx = exited == 0 ? fillPrice
-                    : prevPx.multiply(BigDecimal.valueOf(exited)).add(fillPrice.multiply(BigDecimal.valueOf(take)))
-                            .divide(BigDecimal.valueOf(newExited), 2, java.math.RoundingMode.HALF_UP);
-            open.setExitInfo(EntryExitInfo.builder()
-                    .timestamp(ts(fill.getTimestamp()))
-                    .price(newPx)
-                    .quantity(newExited)
-                    .totalValue(newPx.multiply(BigDecimal.valueOf(newExited)))
-                    .build());
-            if (newExited >= entryQty) {
-                BigDecimal entryPx = open.getEntryInfo().getPrice();
-                int cmp = newPx.compareTo(entryPx);
-                open.setStatus(cmp > 0 ? TradeStatus.WIN : cmp < 0 ? TradeStatus.LOSS : TradeStatus.BREAK_EVEN);
+            int remainingOpenQty = openQty - take;
+            BigDecimal entryPx = entry.getPrice();
+            String lotSource = fill.getOrderId() + "#" + open.getTradeId();
+            before.add(TradeDetails.builder().tradeId(open.getTradeId()).status(open.getStatus()).build());
+            if (exited > 0) {
+                // The legacy exit was already sent to Portfolio when sold.
+                after.add(newClosedLot(open, lotSource + "#legacy",
+                        copyScaledEntry(entry, exited, entryPx), legacyExit));
+            }
+
+            EntryExitInfo exit = EntryExitInfo.builder()
+                    .timestamp(sellTs)
+                    .price(fillPrice)
+                    .quantity(take)
+                    .totalValue(fillPrice.multiply(BigDecimal.valueOf(take)))
+                    .build();
+            EntryExitInfo soldEntry = copyScaledEntry(entry, take, entryPx);
+            if (remainingOpenQty == 0) {
+                lastSale = open;
+                closeLot(lastSale, soldEntry, exit);
+            } else {
+                lastSale = newClosedLot(open, lotSource, soldEntry, exit);
+                open.setEntryInfo(copyScaledEntry(entry, remainingOpenQty, entryPx));
+                open.setExitInfo(null);
+                open.setMetrics(null);
+                after.add(open);
+            }
+            after.add(lastSale);
+            if (lastSale.getMetrics() != null) {
+                realizedProfit = realizedProfit.add(lastSale.getMetrics().getProfitLoss());
             }
             remaining -= take;
-            persistAndSync(open, "SELL");
         }
+
         if (remaining > 0) {
             log.warn("FIFO SELL leftover qty={} orderId={}", remaining, fill.getOrderId());
         }
+        if (lastSale == null) {
+            return new OmsSellJournal.Plan(eventId, before, after, null);
+        }
+
+        portfolioSyncInstrumentResolver.resolveForSync(lastSale);
+
+        BigDecimal soldQuantity = BigDecimal.valueOf(qty(fill) - remaining);
+        EquityPosition equity = EquityPosition.builder()
+                .symbol(lastSale.getSymbol())
+                .assetType("EQUITY")
+                .sellQuantity(soldQuantity)
+                .sellPrice(fillPrice)
+                .saleValue(soldQuantity.multiply(fillPrice))
+                .profitLoss(realizedProfit)
+                .action("SELL")
+                .isin(lastSale.getInstrumentInfo() != null ? lastSale.getInstrumentInfo().getIsin() : null)
+                .name(lastSale.getInstrumentInfo() != null ? lastSale.getInstrumentInfo().getDescription() : null)
+                .build();
+        PortfolioSyncEvent update = holdingUpdate(portfolio, "SELL", equity, sellTs)
+                .eventId(eventId)
+                .build();
+        return new OmsSellJournal.Plan(eventId, before, after, update);
     }
 
-    private void persistAndSync(TradeDetails trade, String action) {
+    private static void closeLot(TradeDetails lot, EntryExitInfo entry, EntryExitInfo exit) {
+        TradeMetrics metrics = TradeProcessingServiceImpl.computeRealizedTradeMetrics(
+                entry, exit, lot.getTradePositionType());
+        lot.setEntryInfo(entry);
+        lot.setExitInfo(exit);
+        lot.setMetrics(metrics);
+        int sign = metrics == null ? 0 : metrics.getProfitLoss().signum();
+        lot.setStatus(sign > 0 ? TradeStatus.WIN : sign < 0 ? TradeStatus.LOSS : TradeStatus.BREAK_EVEN);
+    }
+
+    private static TradeDetails newClosedLot(
+            TradeDetails open, String sourceOrderId, EntryExitInfo entry, EntryExitInfo exit) {
+        TradeDetails lot = TradeDetails.builder()
+                .tradeId(UUID.randomUUID().toString())
+                .sourceOrderId(sourceOrderId)
+                .portfolioId(open.getPortfolioId())
+                .symbol(open.getSymbol())
+                .userId(open.getUserId())
+                .instrumentInfo(open.getInstrumentInfo())
+                .tradePositionType(open.getTradePositionType())
+                .tags(open.getTags() != null ? List.copyOf(open.getTags()) : null)
+                .strategy(open.getStrategy())
+                .notes(open.getNotes())
+                .build();
+        closeLot(lot, entry, exit);
+        return lot;
+    }
+
+    private static EntryExitInfo copyScaledEntry(EntryExitInfo orig, int targetQty, BigDecimal entryPx) {
+        BigDecimal scaledFees = orig.getFees();
+        int origQty = orig.getQuantity() != null ? orig.getQuantity() : 0;
+        if (scaledFees != null && origQty > 0 && targetQty != origQty) {
+            scaledFees = scaledFees
+                    .multiply(BigDecimal.valueOf(targetQty))
+                    .divide(BigDecimal.valueOf(origQty), 4, RoundingMode.HALF_UP);
+        }
+        return EntryExitInfo.builder()
+                .timestamp(orig.getTimestamp())
+                .price(entryPx)
+                .quantity(targetQty)
+                .totalValue(entryPx != null ? entryPx.multiply(BigDecimal.valueOf(targetQty)) : null)
+                .fees(scaledFees)
+                .reason(orig.getReason())
+                .build();
+    }
+
+    private void persistBuy(TradeDetails trade, PortfolioModel portfolio) {
         portfolioSyncInstrumentResolver.resolveForSync(trade);
         TradeDetails saved = tradeDetailsService.saveTradeDetails(trade);
         tradeProcessingService.applyTradesDelta(List.of(saved), saved.getPortfolioId(), saved.getUserId());
-        BigDecimal qty = saved.getEntryInfo() != null && saved.getEntryInfo().getQuantity() != null
-                ? BigDecimal.valueOf(saved.getEntryInfo().getQuantity()) : BigDecimal.ZERO;
-        BigDecimal px = saved.getEntryInfo() != null && saved.getEntryInfo().getPrice() != null
-                ? saved.getEntryInfo().getPrice() : BigDecimal.ZERO;
-        BigDecimal sellQty = saved.getExitInfo() != null && saved.getExitInfo().getQuantity() != null
-                ? BigDecimal.valueOf(saved.getExitInfo().getQuantity()) : null;
-        BigDecimal sellPx = saved.getExitInfo() != null ? saved.getExitInfo().getPrice() : null;
-        String isin = saved.getInstrumentInfo() != null ? saved.getInstrumentInfo().getIsin() : null;
-        String name = saved.getInstrumentInfo() != null ? saved.getInstrumentInfo().getDescription() : null;
+
         EquityPosition equity = EquityPosition.builder()
                 .symbol(saved.getSymbol())
                 .assetType("EQUITY")
-                .quantity(qty)
-                .avgBuyingPrice(px)
-                .investmentValue(px.multiply(qty))
-                .sellQuantity(sellQty)
-                .sellPrice(sellPx)
-                .saleValue(sellQty != null && sellPx != null ? sellQty.multiply(sellPx) : null)
-                .tradeStatus(saved.getStatus() != null ? saved.getStatus().name() : "OPEN")
-                .action(action)
-                .isin(isin)
-                .name(name)
+                .quantity(BigDecimal.valueOf(saved.getEntryInfo().getQuantity()))
+                .avgBuyingPrice(saved.getEntryInfo().getPrice())
+                .investmentValue(saved.getEntryInfo().getTotalValue())
+                .tradeStatus(saved.getStatus().name())
+                .action("BUY")
+                .isin(saved.getInstrumentInfo() != null ? saved.getInstrumentInfo().getIsin() : null)
+                .name(saved.getInstrumentInfo() != null ? saved.getInstrumentInfo().getDescription() : null)
                 .build();
-        tradeHoldingEventPublisher.publishHoldingUpdate(PortfolioSyncEvent.builder()
-                .id(saved.getPortfolioId())
-                .portfolioId(fillName(saved))
-                .action(action)
-                .userId(saved.getUserId())
-                .portfolioKind("PAPER")
-                .equities(List.of(equity))
-                .timestamp(LocalDateTime.now())
-                .build());
+        tradeHoldingEventPublisher.publishHoldingUpdate(
+                holdingUpdate(portfolio, "BUY", equity, LocalDateTime.now(MARKET_ZONE)).build());
     }
 
-    private String fillName(TradeDetails saved) {
-        return portfolioPersistenceService.findByPortfolioId(saved.getPortfolioId())
-                .map(p -> p.getName() != null ? p.getName() : saved.getPortfolioId())
-                .orElse(saved.getPortfolioId());
+    private static PortfolioSyncEvent.PortfolioSyncEventBuilder holdingUpdate(
+            PortfolioModel portfolio, String action, EquityPosition equity, LocalDateTime timestamp) {
+        return PortfolioSyncEvent.builder()
+                .id(portfolio.getPortfolioId())
+                .portfolioId(portfolio.getName() != null ? portfolio.getName() : portfolio.getPortfolioId())
+                .action(action)
+                .userId(portfolio.getOwnerId())
+                .portfolioKind("PAPER")
+                .equities(List.of(equity))
+                .timestamp(timestamp);
     }
 
     private static int qty(OmsFillEvent fill) {
@@ -182,14 +266,16 @@ public class OmsFillJournalService {
         return new BigDecimal(fill.getPrice() == null ? "0" : fill.getPrice());
     }
 
+    private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Kolkata");
+
     private static LocalDateTime ts(String value) {
         if (value == null || value.isBlank()) {
-            return LocalDateTime.now();
+            return LocalDateTime.now(MARKET_ZONE);
         }
         try {
-            return OffsetDateTime.parse(value).toLocalDateTime();
+            return OffsetDateTime.parse(value).atZoneSameInstant(MARKET_ZONE).toLocalDateTime();
         } catch (Exception e) {
-            return LocalDateTime.now();
+            return LocalDateTime.now(MARKET_ZONE);
         }
     }
 }

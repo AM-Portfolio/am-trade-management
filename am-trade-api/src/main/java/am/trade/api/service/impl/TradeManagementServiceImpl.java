@@ -1461,10 +1461,10 @@ public class TradeManagementServiceImpl implements TradeManagementService {
                         && existing.subtract(entry.getValue()).abs().compareTo(BigDecimal.ONE) <= 0) {
                     continue;
                 }
-                metrics.setTotalValue(entry.getValue());
-                portfolioService.savePortfolio(portfolio);
-                evictPortfolioSummaryCache();
-                log.info("Refreshed portfolio {} totalValue to {}", entry.getKey(), entry.getValue());
+                if (portfolioService.updatePortfolioValueIfPresent(portfolio, entry.getValue())) {
+                    evictPortfolioSummaryCache();
+                    log.info("Refreshed portfolio {} totalValue to {}", entry.getKey(), entry.getValue());
+                }
             } catch (Exception e) {
                 log.warn("Failed to refresh totalValue for portfolio {}: {}", entry.getKey(), e.getMessage());
             }

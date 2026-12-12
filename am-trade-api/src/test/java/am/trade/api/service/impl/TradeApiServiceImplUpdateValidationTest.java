@@ -28,6 +28,9 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -86,17 +89,19 @@ class TradeApiServiceImplUpdateValidationTest {
     }
 
     @Test
-    void updateTrade_validClosed_clearsClientMetricsBeforeSave() {
+    void updateTrade_validClosed_recomputesRealizedMetricsAndIgnoresForgedPnl() {
         TradeDetails original = ownedOpenTrade("t-2");
         when(tradeDetailsService.findModelByTradeId("t-2")).thenReturn(Optional.of(original));
         when(tradeDetailsService.saveTradeDetails(any())).thenAnswer(inv -> {
             TradeDetails saved = inv.getArgument(0);
-            assertNull(saved.getMetrics());
+            assertNotNull(saved.getMetrics());
+            assertNotEquals(0, new BigDecimal("99999").compareTo(saved.getMetrics().getProfitLoss()));
+            assertEquals(0, new BigDecimal("-6900").compareTo(saved.getMetrics().getProfitLoss()));
             return saved;
         });
 
         TradeDetails update = ownedOpenTrade("t-2");
-        update.setStatus(TradeStatus.WIN);
+        update.setStatus(TradeStatus.LOSS);
         update.setExitInfo(EntryExitInfo.builder()
                 .timestamp(original.getEntryInfo().getTimestamp().plusHours(1))
                 .price(new BigDecimal("120"))
@@ -109,6 +114,20 @@ class TradeApiServiceImplUpdateValidationTest {
         service.updateTrade("t-2", update);
 
         // The update and the existing pre-Kafka instrument normalization both persist the trade.
+        verify(tradeDetailsService, times(2)).saveTradeDetails(any());
+    }
+
+    @Test
+    void addTrade_openTrade_keepsMetricsNull() {
+        TradeDetails open = ownedOpenTrade("t-open");
+        open.setMetrics(TradeMetrics.builder().profitLoss(new BigDecimal("5000")).build());
+        when(tradeDetailsService.saveTradeDetails(any())).thenAnswer(inv -> {
+            TradeDetails saved = inv.getArgument(0);
+            assertNull(saved.getMetrics());
+            return saved;
+        });
+
+        service.addTrade(open);
         verify(tradeDetailsService, times(2)).saveTradeDetails(any());
     }
 

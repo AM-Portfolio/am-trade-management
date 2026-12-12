@@ -7,6 +7,7 @@ import am.trade.dashboard.service.metrics.calculator.impl.AverageTradeCalculator
 import am.trade.dashboard.service.metrics.calculator.impl.BestWorstDayCalculator;
 import am.trade.dashboard.service.metrics.calculator.impl.ConsistencyMetricsCalculator;
 import am.trade.dashboard.service.metrics.calculator.impl.LargestTradeCalculator;
+import am.trade.dashboard.service.metrics.calculator.impl.StreakCalculator;
 import am.trade.dashboard.service.metrics.calculator.impl.TradeFrequencyCalculator;
 import am.trade.dashboard.service.metrics.calculator.impl.TimeBasedReturnCalculator;
 import lombok.RequiredArgsConstructor;
@@ -162,6 +163,30 @@ public class MetricsRegistry {
                         log.error("Error calculating consistency metrics", e);
                     }
                 });
+
+        // Process StreakCalculator (longestWinningStreak + longestLosingStreak)
+        calculators.stream()
+                .filter(c -> c instanceof StreakCalculator)
+                .findFirst()
+                .ifPresent(calculator -> {
+                    try {
+                        ((StreakCalculator) calculator).calculateStreaks(trades, metrics);
+                    } catch (Exception e) {
+                        log.error("Error calculating streak metrics", e);
+                    }
+                });
+
+        // Process TradeFrequencyCalculator (tradesPerDay/Week/Month, tradingDays, avgVolumePerTrade)
+        calculators.stream()
+                .filter(c -> c instanceof TradeFrequencyCalculator)
+                .findFirst()
+                .ifPresent(calculator -> {
+                    try {
+                        ((TradeFrequencyCalculator) calculator).calculateFrequencyMetrics(trades, metrics);
+                    } catch (Exception e) {
+                        log.error("Error calculating frequency metrics", e);
+                    }
+                });
     }
     
     /**
@@ -176,7 +201,9 @@ public class MetricsRegistry {
                calculator instanceof AverageTradeCalculator ||
                calculator instanceof AverageHoldingTimeCalculator ||
                calculator instanceof BestWorstDayCalculator ||
-               calculator instanceof ConsistencyMetricsCalculator;
+               calculator instanceof ConsistencyMetricsCalculator ||
+               calculator instanceof StreakCalculator ||
+               calculator instanceof TradeFrequencyCalculator;
     }
     
     /**
@@ -230,7 +257,12 @@ public class MetricsRegistry {
         setters.put("averageHoldingTimeMinutes", PerformanceMetrics::setAverageHoldingTimeMinutes);
         
         // Efficiency metrics
-        setters.put("returnOnCapital", PerformanceMetrics::setReturnOnCapital);
+        setters.put("returnOnCapital", (metrics, value) -> {
+            metrics.setReturnOnCapital(value);
+            if (metrics.getTotalProfitLossPercentage() == null) {
+                metrics.setTotalProfitLossPercentage(value);
+            }
+        });
         setters.put("returnPerUnit", PerformanceMetrics::setReturnPerUnit);
         setters.put("tradesPerDay", (metrics, value) -> {
             // No direct setter for tradesPerDay; metric is tracked via distribution service

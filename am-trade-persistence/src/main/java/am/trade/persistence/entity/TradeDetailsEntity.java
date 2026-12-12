@@ -65,6 +65,8 @@ public class TradeDetailsEntity {
     @Indexed(unique = true, sparse = true)
     private String sourceOrderId;
 
+    private Long omsSellRevision;
+
     @Indexed
     private String portfolioId;
 

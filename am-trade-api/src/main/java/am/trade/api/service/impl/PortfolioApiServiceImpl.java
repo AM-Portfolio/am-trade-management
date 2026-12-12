@@ -10,6 +10,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.am.security.context.UserContext;
 import am.trade.api.client.AmPortfolioDeleteClient;
@@ -141,36 +143,51 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
 
     @Override
     @Transactional
-    @org.springframework.cache.annotation.CacheEvict(value = {"portfolioSummary", "tradeSummaryCache"}, allEntries = true)
     public void deletePortfolio(String portfolioId, boolean deleteTrades) {
         String userId = UserContext.getUserIdOrThrow();
         log.info("Deleting portfolio: {} for user: {}. deleteTrades: {}", portfolioId, userId, deleteTrades);
+        boolean brokerId = isBrokerPortfolioId(portfolioId);
 
         java.util.Optional<PortfolioModel> existingPortfolioOpt = portfolioPersistenceService.findByPortfolioId(portfolioId);
 
         if (existingPortfolioOpt.isEmpty()) {
-            log.warn("Portfolio {} not found in local trade DB. Sync-deleting on am-portfolio (not Kafka-only).",
-                    portfolioId);
-            // Portfolio-only book: am-portfolio is the only source of truth. Failure must not
-            // return 204 (ghost remains). Map transport/config errors to a clean 503 body —
-            // do not swallow like the local-present path below (local delete already succeeded).
-            try {
-                timeDeleteStage("remote_delete", () -> amPortfolioDeleteClient.deleteBrokerPortfolio(portfolioId, userId));
-                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
-            } catch (IllegalStateException e) {
-                log.error("am-portfolio sync-delete failed for portfolio-only book portfolioId={}: {}",
-                        portfolioId, e.getMessage());
-                throw new TradeException(
-                        "Unable to delete portfolio on am-portfolio: " + e.getMessage(),
-                        e,
-                        HttpStatus.SERVICE_UNAVAILABLE);
+            if (!brokerId) {
+                // Legacy Trade books use their display name as the identifier. A
+                // first delete can remove the local Trade row while an old or
+                // duplicate am-portfolio broker document is still visible. Allow
+                // the retry to publish the same owner-scoped delete so the
+                // portfolio consumer can remove every matching legacy row.
+                log.warn("Legacy portfolio {} is absent from local Trade DB; retrying owner-scoped delete", portfolioId);
+                removeOwnedTrades(portfolioId, userId, deleteTrades);
+                try {
+                    timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                            portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO"));
+                    evictDeleteCachesAfterCommit(userId);
+                } catch (Exception e) {
+                    log.error("Failed to publish legacy portfolio delete portfolioId={}: {}",
+                            portfolioId, e.getMessage(), e);
+                    throw new TradeException("Unable to queue portfolio deletion", e,
+                            HttpStatus.SERVICE_UNAVAILABLE);
+                }
+                return;
             }
+            log.warn("Portfolio {} not found in local trade DB. Deleting through the portfolio sync event.",
+                    portfolioId);
+            // Portfolio-only book: am-portfolio owns the record. Queue its owner-scoped
+            // DELETE_PORTFOLIO event instead of blocking on an internal HTTP route that may
+            // not exist on the currently deployed am-portfolio version.
+            // Historical trades can exist without a local PortfolioEntity. The explicit
+            // delete/unassign flag still applies to those owner-scoped rows.
+            removeOwnedTrades(portfolioId, userId, deleteTrades);
             try {
                 timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
                         portfolioId, portfolioId, userId, new ArrayList<>(), "DELETE_PORTFOLIO"));
+                evictDeleteCachesAfterCommit(userId);
             } catch (Exception e) {
-                log.warn("Backup DELETE_PORTFOLIO Kafka dispatch failed after sync delete portfolioId={}: {}",
-                        portfolioId, e.getMessage());
+                log.error("Failed to publish portfolio-only delete event portfolioId={}: {}",
+                        portfolioId, e.getMessage(), e);
+                throw new TradeException("Unable to queue portfolio deletion", e,
+                        HttpStatus.SERVICE_UNAVAILABLE);
             }
             return;
         }
@@ -182,24 +199,29 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             throw new IllegalArgumentException("You are not authorized to delete this portfolio");
         }
 
-        List<TradeDetails> trades = new ArrayList<>();
-        if (deleteTrades) {
-            timeDeleteStage("local_trade_delete", () -> {
-                trades.addAll(tradeDetailsService.findModelsByPortfolioId(portfolioId));
-                tradeDetailsService.deletePortfolioTradeSnapshot(
-                        portfolioId, trades.stream().map(TradeDetails::getTradeId).toList());
-                TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
-            });
+        removeOwnedTrades(portfolioId, userId, deleteTrades);
+        if (brokerId) {
+            timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                    portfolioId, existingPortfolio.getName(), userId, List.of(), "DELETE_PORTFOLIO"));
+        } else {
+            // Legacy trade books use a display name as their ID. Do not make the local
+            // delete wait for am-portfolio's HTTP service: that dependency used to turn
+            // a temporary outage into a failed delete and left the book visible. The
+            // existing Kafka consumer deletes the am-portfolio row by owner + name.
+            String name = existingPortfolio.getName();
+            String legacyName = name == null || name.isBlank() ? portfolioId : name;
+            timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
+                    portfolioId, legacyName, userId, List.of(), "DELETE_PORTFOLIO"));
         }
-        timeDeleteStage("kafka_publish", () -> tradeApiService.publishBulkPortfolioSyncEvent(
-                portfolioId, existingPortfolio.getName(), userId, trades, "DELETE_PORTFOLIO"));
 
         timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
-        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
+        evictDeleteCachesAfterCommit(userId);
         log.info("Successfully deleted portfolio: {}", portfolioId);
 
-        // Dual-DB: also sync-delete am-portfolio so broker books cannot remain as ghosts
-        // when Kafka fan-out is slow/missed. 404 is treated as success by the client.
+        // Dual-DB: broker-ID books are sync-deleted from am-portfolio in the background
+        // so transient downstream failures do not block the local delete response.
+        // Legacy-name books are removed by the DELETE_PORTFOLIO Kafka event above.
+        if (!brokerId) return;
         try {
             REMOTE_DELETE_EXECUTOR.execute(() -> {
                 try {
@@ -210,6 +232,64 @@ public class PortfolioApiServiceImpl implements PortfolioApiService {
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             log.warn("Remote portfolio delete queue full; Kafka sync remains available portfolioId={}", portfolioId);
+        }
+    }
+
+    @Override
+    @Transactional
+    public void deleteTradeRecords(String portfolioId, boolean deleteTrades) {
+        String userId = UserContext.getUserIdOrThrow();
+        var portfolio = portfolioPersistenceService.findByPortfolioId(portfolioId);
+        if (portfolio.isPresent() && !userId.equals(portfolio.get().getOwnerId())) {
+            throw new TradeException("You are not authorized to delete this portfolio", HttpStatus.FORBIDDEN);
+        }
+        // Portfolio was handled separately. A Kafka delete can arrive first, so
+        // finish the requested action for this owner's trades even without a local book.
+        removeOwnedTrades(portfolioId, userId, deleteTrades);
+        if (portfolio.isPresent()) {
+            timeDeleteStage("local_portfolio_delete", () -> portfolioPersistenceService.deleteByPortfolioId(portfolioId));
+        }
+        evictDeleteCachesAfterCommit(userId);
+    }
+
+    private void removeOwnedTrades(String portfolioId, String userId, boolean deleteTrades) {
+        if (deleteTrades) {
+            timeDeleteStage("local_trade_delete", () ->
+                    tradeDetailsService.deleteOwnedPortfolioTrades(portfolioId, userId));
+        } else {
+            timeDeleteStage("local_trade_unassign", () ->
+                    tradeDetailsService.unassignPortfolioTrades(portfolioId, userId));
+        }
+    }
+
+    private void evictDeleteCaches(String userId) {
+        TradeReadSnapshotCache.invalidateUser(cacheManager, userId);
+        try {
+            var cache = cacheManager.getCache("portfolioSummary");
+            if (cache != null) cache.evictIfPresent(userId);
+        } catch (RuntimeException e) {
+            log.warn("Trade portfolio list cache eviction failed after deletion", e);
+        }
+    }
+
+    private void evictDeleteCachesAfterCommit(String userId) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    evictDeleteCaches(userId);
+                }
+            });
+        } else {
+            evictDeleteCaches(userId);
+        }
+    }
+
+    private static boolean isBrokerPortfolioId(String portfolioId) {
+        try {
+            return UUID.fromString(portfolioId).toString().equalsIgnoreCase(portfolioId);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
