@@ -22,6 +22,7 @@ class Venue(str, Enum):
 class InstrumentType(str, Enum):
     EQUITY = "EQUITY"
     OPTION = "OPTION"
+    FUTURE = "FUTURE"
 
 
 class OrderSide(str, Enum):
@@ -54,10 +55,18 @@ class OptionType(str, Enum):
 
 
 class OptionLeg(BaseModel):
+    instrumentKey: str | None = None
     underlying: str
     expiry: str
     strike: str
     optionType: OptionType
+    lotSize: int = 1
+
+
+class FutureLeg(BaseModel):
+    instrumentKey: str | None = None
+    underlying: str
+    expiry: str
     lotSize: int = 1
 
 
@@ -104,6 +113,7 @@ class OrderCreateRequest(BaseModel):
     trailJump: str | None = None
     entryType: OrderType | None = None
     option: OptionLeg | None = None
+    future: FutureLeg | None = None
     amo: bool = False
     productMode: str | None = None
 
@@ -138,6 +148,7 @@ class OrderResponse(BaseModel):
     ocoGroupId: str | None = None
     parentOrderId: str | None = None
     option: OptionLeg | None = None
+    future: FutureLeg | None = None
     walletSnapshot: WalletSnapshot
     createdAt: datetime
     updatedAt: datetime
@@ -152,6 +163,9 @@ class PositionResponse(BaseModel):
     walletId: str
     symbol: str
     qty: str
+    instrumentType: InstrumentType | None = None
+    option: OptionLeg | None = None
+    future: FutureLeg | None = None
 
 
 class PositionListResponse(BaseModel):

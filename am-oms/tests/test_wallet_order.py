@@ -5,7 +5,7 @@ import httpx
 import pytest
 from am_platform_common import APIException
 from am_oms.matcher import match_once
-from am_oms.schemas import InstrumentType, OrderCreateRequest, OrderSide, OrderType, Venue, WalletCreateRequest, WalletKind
+from am_oms.schemas import InstrumentType, OptionLeg, OptionType, OrderCreateRequest, OrderSide, OrderType, Venue, WalletCreateRequest, WalletKind
 from am_oms.services import Oms
 from am_oms.session import MarketStatusView, SessionPhase, phase_from_status, status_from_payload
 
@@ -67,6 +67,7 @@ class Fake:
         self.calendar_ok = calendar_ok
         self.ohlc_calls = 0
         self.last_price_only_calls = []
+        self.symbol_calls = []
 
     async def create_journal_portfolio(self, token, seed):
         if self.fail_journal:
@@ -95,6 +96,7 @@ class Fake:
 
     async def ltp_many(self, symbols, *, last_price_only=False, refresh=False, matcher=True):
         self.ohlc_calls += 1
+        self.symbol_calls.extend(symbols)
         out = {}
         for s in symbols:
             u = s.upper()
@@ -154,11 +156,35 @@ async def test_buy_sell_and_rejects():
     o6, _ = await oms.create_order("u1", "tok", "k5", _req(w, symbol="BAD"))
     assert o6.rejectReason == "LTP_UNAVAILABLE"
     o7, _ = await oms.create_order("u1", "tok", "k6", _req(w, instrumentType=InstrumentType.OPTION))
-    assert o7.rejectReason == "OPTIONS_NOT_ENABLED"
+    assert o7.rejectReason == "OPTION_CONTRACT_REQUIRED"
     o8, _ = await oms.create_order("u1", "tok", "k7", _req(w, venue=Venue.LIVE))
     assert o8.rejectReason == "LIVE_NOT_ENABLED"
     assert fake.events
     assert True in fake.last_price_only_calls
+
+
+@pytest.mark.asyncio
+async def test_paper_option_order_uses_option_contract_and_fills():
+    db, fake = DB(), Fake(ltp=Decimal("125.50"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
+    req = _req(
+        w,
+        symbol="NIFTY50 26 DEC 25000 CE",
+        instrumentType=InstrumentType.OPTION,
+        option=OptionLeg(
+            instrumentKey="NSE_FO|12345",
+            underlying="NIFTY 50", expiry="2026-12-26", strike="25000", optionType=OptionType.CE, lotSize=50,
+        ),
+        quantity="50",
+    )
+    order, status = await oms.create_order("u1", "tok", "option-1", req)
+    assert status == 201
+    assert order.status.value == "FILLED"
+    assert order.instrumentType == InstrumentType.OPTION
+    assert order.option is not None and order.option.optionType == OptionType.CE
+    assert fake.events[-1]["instrumentType"] == "OPTION"
+    assert fake.symbol_calls[-1] == "NSE_FO|12345"
 
 
 @pytest.mark.asyncio

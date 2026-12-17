@@ -56,6 +56,19 @@ def _enum(v):
     return v.value if hasattr(v, "value") else v
 
 
+def _quote_symbol(value) -> str:
+    """Use canonical derivative key when present; equity keeps symbol behavior."""
+    if isinstance(value, dict):
+        leg = value.get("option") or value.get("future")
+        if isinstance(leg, dict) and leg.get("instrumentKey"):
+            return str(leg["instrumentKey"]).strip().upper()
+        return str(value.get("symbol", "")).strip().upper()
+    leg = getattr(value, "option", None) or getattr(value, "future", None)
+    if leg is not None and getattr(leg, "instrumentKey", None):
+        return str(leg.instrumentKey).strip().upper()
+    return str(getattr(value, "symbol", value)).strip().upper()
+
+
 def _order(d: dict, w: dict) -> OrderResponse:
     return OrderResponse(
         orderId=d["orderId"], walletId=d["walletId"], ownerId=d["ownerId"], venue=_enum(d["venue"]),
@@ -66,7 +79,7 @@ def _order(d: dict, w: dict) -> OrderResponse:
         triggerPrice=d.get("triggerPrice"), targetPrice=d.get("targetPrice"),
         stopLoss=d.get("stopLoss"), trailJump=d.get("trailJump"),
         ocoGroupId=d.get("ocoGroupId"), parentOrderId=d.get("parentOrderId"),
-        option=d.get("option"), walletSnapshot=_snap(w), createdAt=d["createdAt"],
+        option=d.get("option"), future=d.get("future"), walletSnapshot=_snap(w), createdAt=d["createdAt"],
         updatedAt=d["updatedAt"], idempotencyKey=d["idempotencyKey"],
     )
 
@@ -108,7 +121,10 @@ class Oms:
         await self._wallet(owner, wallet_id)
         rows = await self.db.positions.find({"walletId": wallet_id}).to_list(100)
         return PositionListResponse(items=[
-            PositionResponse(walletId=r["walletId"], symbol=r["symbol"], qty=money(r.get("qty", 0)))
+            PositionResponse(
+                walletId=r["walletId"], symbol=r["symbol"], qty=money(r.get("qty", 0)),
+                instrumentType=r.get("instrumentType"), option=r.get("option"), future=r.get("future"),
+            )
             for r in rows if Decimal(str(r.get("qty", 0))) != 0
         ])
 
@@ -120,8 +136,10 @@ class Oms:
         t, oid = now(), uid()
         if req.venue == Venue.LIVE:
             return await self._reject(oid, owner, key, req, t, w, "LIVE_NOT_ENABLED")
-        if req.instrumentType == InstrumentType.OPTION:
-            return await self._reject(oid, owner, key, req, t, w, "OPTIONS_NOT_ENABLED")
+        if req.instrumentType == InstrumentType.OPTION and req.option is None:
+            return await self._reject(oid, owner, key, req, t, w, "OPTION_CONTRACT_REQUIRED")
+        if req.instrumentType == InstrumentType.FUTURE and req.future is None:
+            return await self._reject(oid, owner, key, req, t, w, "FUTURE_CONTRACT_REQUIRED")
         if req.orderType == OrderType.STOP_LIMIT:
             return await self._reject(oid, owner, key, req, t, w, "STOP_LIMIT_NOT_ENABLED")
         if req.amo:
@@ -356,7 +374,7 @@ class Oms:
         if _enum(d.get("venue", Venue.PAPER.value)) != Venue.PAPER.value:
             return False
         if ltp is None:
-            ltp = await self.clients.ltp(d["symbol"], last_price_only=True, refresh=False)
+            ltp = await self.clients.ltp(_quote_symbol(d), last_price_only=True, refresh=False)
         if ltp is None:
             return False
         ot = OrderType(_enum(d["orderType"]))
@@ -404,7 +422,7 @@ class Oms:
         code = engine.market_reject_code()
         if code:
             return await self._reject(oid, owner, key, req, t, w, code)
-        ltp = await self.clients.ltp(req.symbol.upper(), last_price_only=True, refresh=True)
+        ltp = await self.clients.ltp(_quote_symbol(req), last_price_only=True, refresh=True)
         if ltp is None:
             return await self._reject(oid, owner, key, req, t, w, "LTP_UNAVAILABLE")
         return await self._fill_now(oid, owner, key, req, w, t, ltp, reserve=False)
@@ -415,7 +433,7 @@ class Oms:
         lim = Decimal(req.limitPrice)
         if not engine.can_immediate_touch_fill():
             return await self._rest(oid, owner, key, req, w, t, do_reserve=(req.side == OrderSide.BUY), limit=req.limitPrice)
-        ltp = await self.clients.ltp(req.symbol.upper(), last_price_only=True, refresh=True)
+        ltp = await self.clients.ltp(_quote_symbol(req), last_price_only=True, refresh=True)
         if ltp is None:
             return await self._reject(oid, owner, key, req, t, w, "LTP_UNAVAILABLE")
         if limit_touchable(req.side, ltp, lim):
@@ -429,7 +447,7 @@ class Oms:
             return await self._reject(oid, owner, key, req, t, w, "VALIDATION")
         if not engine.can_immediate_touch_fill():
             return await self._rest(oid, owner, key, req, w, t, do_reserve=False, trigger=trig)
-        ltp = await self.clients.ltp(req.symbol.upper(), last_price_only=True, refresh=True)
+        ltp = await self.clients.ltp(_quote_symbol(req), last_price_only=True, refresh=True)
         if ltp is None:
             return await self._reject(oid, owner, key, req, t, w, "LTP_UNAVAILABLE")
         if stop_touchable(req.side, ltp, Decimal(trig)):
@@ -442,7 +460,7 @@ class Oms:
         # Trail always rests; peak seeded when OPEN LTP available, else rest with jump only.
         ltp = None
         if engine.can_immediate_touch_fill():
-            ltp = await self.clients.ltp(req.symbol.upper(), last_price_only=True, refresh=True)
+            ltp = await self.clients.ltp(_quote_symbol(req), last_price_only=True, refresh=True)
         if ltp is None:
             # Rest without peak until matcher has LTP
             jump = Decimal(req.trailJump)
@@ -573,7 +591,10 @@ class Oms:
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
         await self.db.positions.update_one(
             {"walletId": w["walletId"], "symbol": d["symbol"]},
-            {"$set": {"walletId": w["walletId"], "symbol": d["symbol"], "qty": money(pq)}},
+            {"$set": {
+                "walletId": w["walletId"], "symbol": d["symbol"], "qty": money(pq),
+                "instrumentType": d.get("instrumentType"), "option": d.get("option"), "future": d.get("future"),
+            }},
             upsert=True,
         )
         d["status"], d["fillPrice"], d["filledQuantity"], d["updatedAt"] = (
@@ -587,7 +608,7 @@ class Oms:
             "eventId": uid(), "source": "am-oms", "dataVersion": "1.0", "orderId": d["orderId"],
             "walletId": w["walletId"], "ownerId": d["ownerId"], "action": side.value,
             "symbol": d["symbol"], "quantity": money(qty), "price": money(fill_px),
-            "instrumentType": "EQUITY", "portfolioKind": "PAPER",
+            "instrumentType": d.get("instrumentType", "EQUITY"), "portfolioKind": "PAPER",
             "id": w["portfolioUuid"], "portfolioId": w["portfolioId"], "timestamp": t.isoformat(),
         })
         oco = d.get("ocoGroupId")
@@ -608,7 +629,12 @@ class Oms:
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
         await self.db.positions.update_one(
             {"walletId": w["walletId"], "symbol": req.symbol.upper()},
-            {"$set": {"walletId": w["walletId"], "symbol": req.symbol.upper(), "qty": money(pq)}},
+            {"$set": {
+                "walletId": w["walletId"], "symbol": req.symbol.upper(), "qty": money(pq),
+                "instrumentType": req.instrumentType.value,
+                "option": req.option.model_dump() if req.option else None,
+                "future": req.future.model_dump() if req.future else None,
+            }},
             upsert=True,
         )
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.FILLED, None, money(px), money(qty),
@@ -647,5 +673,6 @@ class Oms:
             "targetPrice": req.targetPrice, "stopLoss": req.stopLoss,
             "trailJump": trail or req.trailJump,
             "option": req.option.model_dump() if req.option else None,
+            "future": req.future.model_dump() if req.future else None,
             "createdAt": t, "updatedAt": t, "idempotencyKey": key,
         }
