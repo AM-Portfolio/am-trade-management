@@ -29,12 +29,12 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@main
+    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@feature/independent-env-spt-health
     with:
       language: 'java'
       working_directory: '.'
       image_name: 'am-trade-management-service'
       build_context: '.'
       enable_commit_spt: true
-      pipelines_ref: 'main'
+      pipelines_ref: 'feature/independent-env-spt-health'
     secrets: inherit
