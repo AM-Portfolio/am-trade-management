@@ -29,12 +29,12 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@feature/contabo-matrix-preprod-autosync
+    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@main
     with:
       language: 'java'
       working_directory: '.'
       image_name: 'am-trade-management-service'
       build_context: '.'
       enable_commit_spt: true
-      pipelines_ref: 'feature/contabo-matrix-preprod-autosync'
+      pipelines_ref: 'main'
     secrets: inherit
