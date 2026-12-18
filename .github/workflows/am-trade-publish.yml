@@ -36,6 +36,6 @@ jobs:
       image_name: 'am-trade-management-service'
       build_context: '.'
       enable_commit_spt: true
-      # test trigger for verify-deployed-image-tag (argo_api)
+      # test trigger for verify-deployed-image-tag (APP fix)
       pipelines_ref: 'feature/independent-env-spt-health'
     secrets: inherit
