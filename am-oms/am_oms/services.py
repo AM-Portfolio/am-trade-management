@@ -69,6 +69,16 @@ def _quote_symbol(value) -> str:
     return str(getattr(value, "symbol", value)).strip().upper()
 
 
+def _position_symbol(symbol: str, option=None, future=None) -> str:
+    """Use canonical instrumentKey for OPTION/FUTURE positions; EQUITY keeps symbol.upper()."""
+    for leg in (option, future):
+        if isinstance(leg, dict) and leg.get("instrumentKey"):
+            return str(leg["instrumentKey"]).strip().upper()
+        if leg is not None and getattr(leg, "instrumentKey", None):
+            return str(leg.instrumentKey).strip().upper()
+    return str(symbol or "").strip().upper()
+
+
 def _order(d: dict, w: dict) -> OrderResponse:
     return OrderResponse(
         orderId=d["orderId"], walletId=d["walletId"], ownerId=d["ownerId"], venue=_enum(d["venue"]),
@@ -514,13 +524,16 @@ class Oms:
         group, t = uid(), now()
         qty = parent["quantity"]
         sym = parent["symbol"]
+        inst_type = InstrumentType(_enum(parent.get("instrumentType", InstrumentType.EQUITY.value)))
+        opt = parent.get("option")
+        fut = parent.get("future")
         exit_side = OrderSide.SELL if _enum(parent["side"]) == OrderSide.BUY.value else OrderSide.BUY
         wid = parent["walletId"]
         if target:
             lim_req = OrderCreateRequest(
-                walletId=wid, venue=Venue.PAPER, instrumentType=InstrumentType.EQUITY,
+                walletId=wid, venue=Venue.PAPER, instrumentType=inst_type,
                 symbol=sym, side=exit_side, orderType=OrderType.LIMIT, quantity=qty,
-                limitPrice=target,
+                limitPrice=target, option=opt, future=fut,
             )
             oid = uid()
             doc = self._base_order(oid, owner, f"oco-tgt-{parent['orderId']}", lim_req, t,
@@ -529,9 +542,9 @@ class Oms:
             await self.db.orders.insert_one(doc)
         if stop:
             stop_req = OrderCreateRequest(
-                walletId=wid, venue=Venue.PAPER, instrumentType=InstrumentType.EQUITY,
+                walletId=wid, venue=Venue.PAPER, instrumentType=inst_type,
                 symbol=sym, side=exit_side, orderType=OrderType.STOP, quantity=qty,
-                triggerPrice=stop, stopLoss=stop,
+                triggerPrice=stop, stopLoss=stop, option=opt, future=fut,
             )
             oid = uid()
             doc = self._base_order(oid, owner, f"oco-sl-{parent['orderId']}", stop_req, t,
@@ -543,7 +556,8 @@ class Oms:
     async def _fill_now(self, oid, owner, key, req, w, t, px, reserve=False, limit=None, trigger=None):
         qty = Decimal(req.quantity)
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
-        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": req.symbol.upper()}) or {"qty": "0"}
+        pos_sym = _position_symbol(req.symbol, req.option, req.future)
+        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
         pq = Decimal(pos["qty"])
         if req.side == OrderSide.BUY and qty * px > avail:
             return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit, trigger=trigger)
@@ -555,7 +569,8 @@ class Oms:
     async def _rest(self, oid, owner, key, req, w, t, do_reserve=False, limit=None, trigger=None):
         qty = Decimal(req.quantity)
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
-        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": req.symbol.upper()}) or {"qty": "0"}
+        pos_sym = _position_symbol(req.symbol, req.option, req.future)
+        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
         pq = Decimal(pos["qty"])
         if do_reserve:
             px = Decimal(limit)
@@ -576,7 +591,8 @@ class Oms:
         qty = Decimal(d["quantity"])
         side = OrderSide(_enum(d["side"]))
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
-        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": d["symbol"]}) or {"qty": "0"}
+        pos_sym = _position_symbol(d["symbol"], d.get("option"), d.get("future"))
+        pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
         pq = Decimal(pos["qty"])
         if from_reserve and side == OrderSide.BUY:
             res_px = Decimal(d["limitPrice"])
@@ -590,9 +606,9 @@ class Oms:
         w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
         await self.db.positions.update_one(
-            {"walletId": w["walletId"], "symbol": d["symbol"]},
+            {"walletId": w["walletId"], "symbol": pos_sym},
             {"$set": {
-                "walletId": w["walletId"], "symbol": d["symbol"], "qty": money(pq),
+                "walletId": w["walletId"], "symbol": pos_sym, "qty": money(pq),
                 "instrumentType": d.get("instrumentType"), "option": d.get("option"), "future": d.get("future"),
             }},
             upsert=True,
@@ -604,13 +620,18 @@ class Oms:
             {"orderId": d["orderId"]},
             {"$set": {"status": d["status"], "fillPrice": d["fillPrice"], "filledQuantity": d["filledQuantity"], "updatedAt": t}},
         )
-        await self.clients.publish_fill({
+        event = {
             "eventId": uid(), "source": "am-oms", "dataVersion": "1.0", "orderId": d["orderId"],
             "walletId": w["walletId"], "ownerId": d["ownerId"], "action": side.value,
             "symbol": d["symbol"], "quantity": money(qty), "price": money(fill_px),
             "instrumentType": d.get("instrumentType", "EQUITY"), "portfolioKind": "PAPER",
             "id": w["portfolioUuid"], "portfolioId": w["portfolioId"], "timestamp": t.isoformat(),
-        })
+        }
+        if d.get("option"):
+            event["option"] = d["option"]
+        if d.get("future"):
+            event["future"] = d["future"]
+        await self.clients.publish_fill(event)
         oco = d.get("ocoGroupId")
         if oco:
             for sib in await self.db.orders.find({"ocoGroupId": oco, "status": OrderStatus.ACCEPTED.value}).to_list(10):
@@ -627,26 +648,34 @@ class Oms:
     async def _persist_fill(self, oid, owner, key, req, w, t, px, qty, avail, reserved, pq, limit=None, trigger=None):
         w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
+        pos_sym = _position_symbol(req.symbol, req.option, req.future)
+        opt_dump = req.option.model_dump() if req.option else None
+        fut_dump = req.future.model_dump() if req.future else None
         await self.db.positions.update_one(
-            {"walletId": w["walletId"], "symbol": req.symbol.upper()},
+            {"walletId": w["walletId"], "symbol": pos_sym},
             {"$set": {
-                "walletId": w["walletId"], "symbol": req.symbol.upper(), "qty": money(pq),
+                "walletId": w["walletId"], "symbol": pos_sym, "qty": money(pq),
                 "instrumentType": req.instrumentType.value,
-                "option": req.option.model_dump() if req.option else None,
-                "future": req.future.model_dump() if req.future else None,
+                "option": opt_dump,
+                "future": fut_dump,
             }},
             upsert=True,
         )
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.FILLED, None, money(px), money(qty),
                                limit=limit, trigger=trigger)
         await self.db.orders.insert_one(doc)
-        await self.clients.publish_fill({
+        event = {
             "eventId": uid(), "source": "am-oms", "dataVersion": "1.0", "orderId": oid,
             "walletId": w["walletId"], "ownerId": owner, "action": req.side.value,
             "symbol": req.symbol.upper(), "quantity": money(qty), "price": money(px),
             "instrumentType": req.instrumentType.value, "portfolioKind": "PAPER",
             "id": w["portfolioUuid"], "portfolioId": w["portfolioId"], "timestamp": t.isoformat(),
-        })
+        }
+        if opt_dump:
+            event["option"] = opt_dump
+        if fut_dump:
+            event["future"] = fut_dump
+        await self.clients.publish_fill(event)
         return _order(doc, w), 201
 
     async def _reject(self, oid, owner, key, req, t, w, reason, limit=None, trigger=None):

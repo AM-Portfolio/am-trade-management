@@ -346,3 +346,88 @@ async def test_journal_down_no_wallet():
         await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
     assert e.value.status_code == 502 and e.value.error_code == "JOURNAL_UNAVAILABLE"
     assert not db.wallets.rows
+
+
+@pytest.mark.asyncio
+async def test_option_ce_and_pe_positions_do_not_collide():
+    db, fake = DB(), Fake(ltp=Decimal("100"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
+    ce_req = _req(
+        w,
+        symbol="NIFTY50 26 DEC 25000",
+        instrumentType=InstrumentType.OPTION,
+        option=OptionLeg(
+            instrumentKey="NSE_FO|CE100",
+            underlying="NIFTY 50", expiry="2026-12-26", strike="25000", optionType=OptionType.CE, lotSize=50,
+        ),
+        quantity="50",
+    )
+    pe_req = _req(
+        w,
+        symbol="NIFTY50 26 DEC 25000",
+        instrumentType=InstrumentType.OPTION,
+        option=OptionLeg(
+            instrumentKey="NSE_FO|PE100",
+            underlying="NIFTY 50", expiry="2026-12-26", strike="25000", optionType=OptionType.PE, lotSize=50,
+        ),
+        quantity="25",
+    )
+    await oms.create_order("u1", "tok", "ce-1", ce_req)
+    await oms.create_order("u1", "tok", "pe-1", pe_req)
+    positions = (await oms.list_positions("u1", w.walletId)).items
+    by_sym = {p.symbol: p for p in positions}
+    assert set(by_sym.keys()) == {"NSE_FO|CE100", "NSE_FO|PE100"}
+    assert by_sym["NSE_FO|CE100"].qty == "50.00"
+    assert by_sym["NSE_FO|PE100"].qty == "25.00"
+
+
+@pytest.mark.asyncio
+async def test_option_positions_isolated_across_users():
+    db, fake = DB(), Fake(ltp=Decimal("100"))
+    oms = Oms(db, fake)
+    w1, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
+    w2, _ = await oms.create_wallet("u2", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
+    opt = OptionLeg(
+        instrumentKey="NSE_FO|CE200",
+        underlying="NIFTY 50", expiry="2026-12-26", strike="25000", optionType=OptionType.CE, lotSize=50,
+    )
+    await oms.create_order("u1", "tok", "u1-ce", _req(w1, symbol="NIFTY50", instrumentType=InstrumentType.OPTION, option=opt, quantity="50"))
+    await oms.create_order("u2", "tok", "u2-ce", _req(w2, symbol="NIFTY50", instrumentType=InstrumentType.OPTION, option=opt, quantity="100"))
+    p1 = (await oms.list_positions("u1", w1.walletId)).items
+    p2 = (await oms.list_positions("u2", w2.walletId)).items
+    assert len(p1) == 1 and p1[0].symbol == "NSE_FO|CE200" and p1[0].qty == "50.00"
+    assert len(p2) == 1 and p2[0].symbol == "NSE_FO|CE200" and p2[0].qty == "100.00"
+
+
+@pytest.mark.asyncio
+async def test_spawn_oco_exits_preserves_option_metadata():
+    db, fake = DB(), Fake(ltp=Decimal("100"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER))
+    opt = OptionLeg(
+        instrumentKey="NSE_FO|CE300",
+        underlying="NIFTY 50", expiry="2026-12-26", strike="25000", optionType=OptionType.CE, lotSize=50,
+    )
+    o, _ = await oms.create_order(
+        "u1", "tok", "super-opt-1",
+        _req(
+            w,
+            symbol="NIFTY50 26 DEC 25000 CE",
+            instrumentType=InstrumentType.OPTION,
+            option=opt,
+            orderType=OrderType.SUPER,
+            quantity="50",
+            targetPrice="120",
+            stopLoss="80",
+        ),
+    )
+    assert o.status.value == "FILLED"
+    exits = [x for x in await oms.list_orders("u1", w.walletId, "ACCEPTED") if x.parentOrderId == o.orderId]
+    assert len(exits) == 2
+    for ex in exits:
+        assert ex.instrumentType == InstrumentType.OPTION
+        assert ex.option is not None
+        assert ex.option.instrumentKey == "NSE_FO|CE300"
+        assert ex.option.optionType == OptionType.CE
+    assert fake.events[-1]["option"]["instrumentKey"] == "NSE_FO|CE300"
