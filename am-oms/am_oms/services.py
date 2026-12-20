@@ -5,6 +5,7 @@ import httpx
 from pymongo import ReturnDocument
 from am_platform_common import APIException, BadRequestError, NotFoundError
 from am_oms.clients import Clients
+from am_oms.core.config import get_settings
 from am_oms.matcher import limit_touchable, stop_touchable
 from am_oms.paper_execution import PaperExecutionEngine
 from am_oms.schemas import (
@@ -16,10 +17,47 @@ from am_oms.session import phase_from_status
 
 SEED = Decimal("1000000.00")
 _ALLOWED_PRODUCT = {"", "INVESTING", "CNC", "DELIVERY"}
+_INDEX_UNDERLYINGS = {
+    "NIFTY", "NIFTY 50", "NIFTY50", "BANKNIFTY", "NIFTY BANK",
+    "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX",
+}
 
 
 def _rej(code: str, msg: str, **d):
     raise BadRequestError(msg, error_code=code, details=d)
+
+
+def _is_index_derivative(symbol: str, option=None, future=None) -> bool:
+    for leg in (option, future):
+        u = leg.get("underlying") if isinstance(leg, dict) else getattr(leg, "underlying", None)
+        if u:
+            uu = str(u).strip().upper()
+            return uu in _INDEX_UNDERLYINGS or any(
+                uu.startswith(ix) for ix in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+            )
+    s = str(symbol or "").strip().upper()
+    return any(s.startswith(ix) for ix in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"))
+
+
+def calculate_short_margin(
+    spot: Decimal,
+    qty: Decimal,
+    symbol: str,
+    option=None,
+    future=None,
+    index_pct: Decimal | None = None,
+    stock_pct: Decimal | None = None,
+) -> Decimal:
+    """Deterministic Phase 1 margin: index 12%, stock 20% of spot * qty (configurable)."""
+    if qty <= 0 or spot <= 0:
+        return Decimal("0.00")
+    s = get_settings()
+    pct = (
+        Decimal(str(index_pct if index_pct is not None else s.index_margin_pct))
+        if _is_index_derivative(symbol, option, future)
+        else Decimal(str(stock_pct if stock_pct is not None else s.stock_margin_pct))
+    )
+    return (spot * qty * pct).quantize(Decimal("0.01"))
 
 
 def apply_fill(avail: Decimal, reserved: Decimal, pos: Decimal, side: OrderSide, qty: Decimal, px: Decimal):
@@ -39,17 +77,141 @@ def release_buy(avail: Decimal, reserved: Decimal, qty: Decimal, px: Decimal):
     return avail + n, reserved - n
 
 
+def reserve_margin(avail: Decimal, reserved: Decimal, amount: Decimal) -> tuple[Decimal, Decimal]:
+    """Reserve cash/margin for a pending order: available = cash - reserved - blockedMargin."""
+    return avail - amount, reserved + amount
+
+
+def block_margin(avail: Decimal, blocked: Decimal, amount: Decimal) -> tuple[Decimal, Decimal]:
+    """Block margin for an open short F&O position: available = cash - reserved - blockedMargin."""
+    return avail - amount, blocked + amount
+
+
+def release_margin(avail: Decimal, blocked: Decimal, amount: Decimal) -> tuple[Decimal, Decimal]:
+    """Release blocked margin when covering a short F&O position."""
+    rel = min(amount, blocked) if blocked > 0 else Decimal("0.00")
+    return avail + rel, blocked - rel
+
+
 def fill_buy_reserved(avail: Decimal, reserved: Decimal, pos: Decimal, qty: Decimal, res_px: Decimal, fill_px: Decimal):
     avail, reserved = release_buy(avail, reserved, qty, res_px)
     return apply_fill(avail, reserved, pos, OrderSide.BUY, qty, fill_px)
 
 
+def settle_fill(
+    *,
+    avail: Decimal,
+    blocked_wallet: Decimal,
+    pos_qty: Decimal,
+    avg_price: Decimal,
+    pos_blocked: Decimal,
+    pos_realized_pnl: Decimal,
+    side: OrderSide,
+    qty: Decimal,
+    px: Decimal,
+    inst_type: InstrumentType,
+    symbol: str,
+    option=None,
+    future=None,
+) -> tuple[dict | None, str | None]:
+    """Apply fill to wallet and signed position with F&O short margin & close-long-first netting."""
+    is_fno = inst_type in (InstrumentType.OPTION, InstrumentType.FUTURE)
+    if side == OrderSide.BUY:
+        if is_fno and pos_qty < 0:
+            abs_pos = abs(pos_qty)
+            cover_qty = min(qty, abs_pos)
+            rem_qty = qty - cover_qty
+            rel_amt = (
+                (pos_blocked * cover_qty / abs_pos).quantize(Decimal("0.01"))
+                if pos_blocked > 0
+                else Decimal("0.00")
+            )
+            pnl = (avg_price - px) * cover_qty
+            avail, blocked_wallet = release_margin(avail, blocked_wallet, rel_amt)
+            avail += pnl
+            pos_blocked = max(Decimal("0.00"), pos_blocked - rel_amt)
+            pos_realized_pnl += pnl
+            pos_qty += cover_qty
+            if pos_qty == 0:
+                avg_price = Decimal("0.00")
+                pos_blocked = Decimal("0.00")
+            if rem_qty > 0:
+                if rem_qty * px > avail:
+                    return None, "INSUFFICIENT_CASH"
+                avail -= rem_qty * px
+                pos_qty = rem_qty
+                avg_price = px
+        else:
+            if qty * px > avail:
+                return None, "INSUFFICIENT_CASH"
+            avail -= qty * px
+            new_qty = pos_qty + qty
+            avg_price = ((pos_qty * avg_price) + (qty * px)) / new_qty if new_qty > 0 else px
+            pos_qty = new_qty
+    else:
+        if not is_fno:
+            if qty > pos_qty:
+                return None, "INSUFFICIENT_QTY"
+            avail += qty * px
+            pos_realized_pnl += (px - avg_price) * qty
+            pos_qty -= qty
+            if pos_qty == 0:
+                avg_price = Decimal("0.00")
+        else:
+            if pos_qty > 0:
+                close_qty = min(qty, pos_qty)
+                short_qty = qty - close_qty
+                avail += close_qty * px
+                pos_realized_pnl += (px - avg_price) * close_qty
+                pos_qty -= close_qty
+                if pos_qty == 0:
+                    avg_price = Decimal("0.00")
+                if short_qty > 0:
+                    req_margin = calculate_short_margin(px, short_qty, symbol, option, future)
+                    if req_margin > avail:
+                        return None, "INSUFFICIENT_MARGIN"
+                    avail, blocked_wallet = block_margin(avail, blocked_wallet, req_margin)
+                    pos_blocked += req_margin
+                    pos_qty = -short_qty
+                    avg_price = px
+            else:
+                req_margin = calculate_short_margin(px, qty, symbol, option, future)
+                if req_margin > avail:
+                    return None, "INSUFFICIENT_MARGIN"
+                avail, blocked_wallet = block_margin(avail, blocked_wallet, req_margin)
+                pos_blocked += req_margin
+                abs_old = abs(pos_qty)
+                abs_new = abs_old + qty
+                avg_price = ((abs_old * avg_price) + (qty * px)) / abs_new if abs_new > 0 else px
+                pos_qty = -abs_new
+
+    return {
+        "avail": avail,
+        "blocked_wallet": blocked_wallet,
+        "pos_qty": pos_qty,
+        "avg_price": avg_price,
+        "pos_blocked": pos_blocked,
+        "pos_realized_pnl": pos_realized_pnl,
+    }, None
+
+
 def _snap(w: dict) -> WalletSnapshot:
-    return WalletSnapshot(available=money(w["available"]), reserved=money(w["reserved"]))
+    return WalletSnapshot(
+        available=money(w["available"]),
+        reserved=money(w["reserved"]),
+        blockedMargin=money(w.get("blockedMargin", 0)),
+    )
 
 
 def _wallet(d: dict) -> WalletResponse:
-    return WalletResponse(**{**d, "available": money(d["available"]), "reserved": money(d["reserved"])})
+    return WalletResponse(
+        **{
+            **d,
+            "available": money(d["available"]),
+            "reserved": money(d["reserved"]),
+            "blockedMargin": money(d.get("blockedMargin", 0)),
+        }
+    )
 
 
 def _enum(v):
@@ -112,7 +274,7 @@ class Oms:
         t = now()
         doc = {
             "walletId": uid(), "kind": "PAPER", "currency": req.currency, "available": seed,
-            "reserved": money(0), "portfolioId": pname, "portfolioUuid": pid, "ownerId": owner,
+            "reserved": money(0), "blockedMargin": money(0), "portfolioId": pname, "portfolioUuid": pid, "ownerId": owner,
             "createdAt": t, "updatedAt": t,
         }
         await self.db.wallets.insert_one(doc)
@@ -133,6 +295,9 @@ class Oms:
         return PositionListResponse(items=[
             PositionResponse(
                 walletId=r["walletId"], symbol=r["symbol"], qty=money(r.get("qty", 0)),
+                avgPrice=money(r["avgPrice"]) if r.get("avgPrice") is not None else None,
+                blockedMargin=money(r.get("blockedMargin", 0)),
+                realizedPnl=money(r.get("realizedPnl", 0)),
                 instrumentType=r.get("instrumentType"), option=r.get("option"), future=r.get("future"),
             )
             for r in rows if Decimal(str(r.get("qty", 0))) != 0
@@ -479,6 +644,8 @@ class Oms:
             doc["trailJump"] = money(jump)
             await self.db.orders.insert_one(doc)
             return _order(doc, w), 201
+        if req.side == OrderSide.BUY and Decimal(req.quantity) * ltp > Decimal(w["available"]):
+            return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", trail=req.trailJump)
         jump = Decimal(req.trailJump)
         trig = money(ltp - jump if req.side == OrderSide.SELL else ltp + jump)
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.ACCEPTED, None, None, money(0),
@@ -556,15 +723,30 @@ class Oms:
     async def _fill_now(self, oid, owner, key, req, w, t, px, reserve=False, limit=None, trigger=None):
         qty = Decimal(req.quantity)
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
+        blocked_wallet = Decimal(w.get("blockedMargin", 0))
         pos_sym = _position_symbol(req.symbol, req.option, req.future)
         pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
-        pq = Decimal(pos["qty"])
-        if req.side == OrderSide.BUY and qty * px > avail:
-            return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit, trigger=trigger)
-        if req.side == OrderSide.SELL and qty > pq:
-            return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_QTY", limit=limit, trigger=trigger)
-        avail, reserved, pq = apply_fill(avail, reserved, pq, req.side, qty, px)
-        return await self._persist_fill(oid, owner, key, req, w, t, px, qty, avail, reserved, pq, limit=limit, trigger=trigger)
+        pq = Decimal(pos.get("qty", 0))
+        avg_px = Decimal(pos.get("avgPrice", 0))
+        pos_blocked = Decimal(pos.get("blockedMargin", 0))
+        pos_pnl = Decimal(pos.get("realizedPnl", 0))
+        res, err = settle_fill(
+            avail=avail, blocked_wallet=blocked_wallet, pos_qty=pq, avg_price=avg_px,
+            pos_blocked=pos_blocked, pos_realized_pnl=pos_pnl,
+            side=req.side, qty=qty, px=px, inst_type=req.instrumentType,
+            symbol=req.symbol, option=req.option, future=req.future,
+        )
+        if err:
+            return await self._reject(oid, owner, key, req, t, w, err, limit=limit, trigger=trigger)
+        return await self._persist_fill(
+            oid, owner, key, req, w, t, px, qty,
+            res["avail"], reserved, res["pos_qty"],
+            blocked_wallet=res["blocked_wallet"],
+            avg_price=res["avg_price"],
+            pos_blocked=res["pos_blocked"],
+            pos_realized_pnl=res["pos_realized_pnl"],
+            limit=limit, trigger=trigger,
+        )
 
     async def _rest(self, oid, owner, key, req, w, t, do_reserve=False, limit=None, trigger=None):
         qty = Decimal(req.quantity)
@@ -579,7 +761,10 @@ class Oms:
             avail, reserved = reserve_buy(avail, reserved, qty, px)
             w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
             await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
-        elif req.side == OrderSide.SELL and qty > pq:
+        elif req.side == OrderSide.BUY and trigger is not None:
+            if qty * Decimal(trigger) > avail:
+                return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit, trigger=trigger)
+        elif req.side == OrderSide.SELL and req.instrumentType == InstrumentType.EQUITY and qty > pq:
             return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_QTY", limit=limit, trigger=trigger)
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.ACCEPTED, None, None, None, limit=limit, trigger=trigger)
         await self.db.orders.insert_one(doc)
@@ -590,25 +775,37 @@ class Oms:
         t = now()
         qty = Decimal(d["quantity"])
         side = OrderSide(_enum(d["side"]))
+        inst_type = InstrumentType(_enum(d.get("instrumentType", InstrumentType.EQUITY.value)))
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
+        blocked_wallet = Decimal(w.get("blockedMargin", 0))
         pos_sym = _position_symbol(d["symbol"], d.get("option"), d.get("future"))
         pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
-        pq = Decimal(pos["qty"])
+        pq = Decimal(pos.get("qty", 0))
+        avg_px = Decimal(pos.get("avgPrice", 0))
+        pos_blocked = Decimal(pos.get("blockedMargin", 0))
+        pos_pnl = Decimal(pos.get("realizedPnl", 0))
         if from_reserve and side == OrderSide.BUY:
             res_px = Decimal(d["limitPrice"])
-            avail, reserved, pq = fill_buy_reserved(avail, reserved, pq, qty, res_px, fill_px)
-        else:
-            if side == OrderSide.BUY and qty * fill_px > avail:
-                return False
-            if side == OrderSide.SELL and qty > pq:
-                return False
-            avail, reserved, pq = apply_fill(avail, reserved, pq, side, qty, fill_px)
-        w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
+            avail, reserved = release_buy(avail, reserved, qty, res_px)
+        res, err = settle_fill(
+            avail=avail, blocked_wallet=blocked_wallet, pos_qty=pq, avg_price=avg_px,
+            pos_blocked=pos_blocked, pos_realized_pnl=pos_pnl,
+            side=side, qty=qty, px=fill_px, inst_type=inst_type,
+            symbol=d["symbol"], option=d.get("option"), future=d.get("future"),
+        )
+        if err:
+            return False
+        w["available"], w["reserved"], w["blockedMargin"], w["updatedAt"] = (
+            money(res["avail"]), money(reserved), money(res["blocked_wallet"]), t,
+        )
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
         await self.db.positions.update_one(
             {"walletId": w["walletId"], "symbol": pos_sym},
             {"$set": {
-                "walletId": w["walletId"], "symbol": pos_sym, "qty": money(pq),
+                "walletId": w["walletId"], "symbol": pos_sym, "qty": money(res["pos_qty"]),
+                "avgPrice": money(res["avg_price"]),
+                "blockedMargin": money(res["pos_blocked"]),
+                "realizedPnl": money(res["pos_realized_pnl"]),
                 "instrumentType": d.get("instrumentType"), "option": d.get("option"), "future": d.get("future"),
             }},
             upsert=True,
@@ -645,8 +842,15 @@ class Oms:
             await self._spawn_oco_exits(d["ownerId"], d, d.get("targetPrice"), d.get("stopLoss"))
         return True
 
-    async def _persist_fill(self, oid, owner, key, req, w, t, px, qty, avail, reserved, pq, limit=None, trigger=None):
-        w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
+    async def _persist_fill(
+        self, oid, owner, key, req, w, t, px, qty, avail, reserved, pq,
+        blocked_wallet=Decimal("0.00"), avg_price=Decimal("0.00"),
+        pos_blocked=Decimal("0.00"), pos_realized_pnl=Decimal("0.00"),
+        limit=None, trigger=None,
+    ):
+        w["available"], w["reserved"], w["blockedMargin"], w["updatedAt"] = (
+            money(avail), money(reserved), money(blocked_wallet), t,
+        )
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
         pos_sym = _position_symbol(req.symbol, req.option, req.future)
         opt_dump = req.option.model_dump() if req.option else None
@@ -655,6 +859,9 @@ class Oms:
             {"walletId": w["walletId"], "symbol": pos_sym},
             {"$set": {
                 "walletId": w["walletId"], "symbol": pos_sym, "qty": money(pq),
+                "avgPrice": money(avg_price),
+                "blockedMargin": money(pos_blocked),
+                "realizedPnl": money(pos_realized_pnl),
                 "instrumentType": req.instrumentType.value,
                 "option": opt_dump,
                 "future": fut_dump,

@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     matcher_http_timeout: float = Field(default=3.0, alias="AM_OMS_MATCHER_HTTP_TIMEOUT")
     matcher_tick_budget: float = Field(default=8.0, alias="AM_OMS_MATCHER_TICK_BUDGET")
     calendar_cache_seconds: float = Field(default=20.0, alias="AM_OMS_CALENDAR_CACHE_SECONDS")
+    index_margin_pct: float = Field(default=0.12, alias="AM_OMS_INDEX_MARGIN_PCT")
+    stock_margin_pct: float = Field(default=0.20, alias="AM_OMS_STOCK_MARGIN_PCT")
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
     @computed_field  # type: ignore[prop-decorator]
