@@ -122,6 +122,7 @@ def settle_fill(
 ) -> tuple[dict | None, str | None]:
     """Apply fill to wallet and signed position with F&O short margin & close-long-first netting."""
     is_fno = inst_type in (InstrumentType.OPTION, InstrumentType.FUTURE)
+    deficit = Decimal("0.00")
     if side == OrderSide.BUY:
         if is_fno and pos_qty < 0:
             abs_pos = abs(pos_qty)
@@ -135,6 +136,10 @@ def settle_fill(
             pnl = (avg_price - px) * cover_qty
             avail, blocked_wallet = release_margin(avail, blocked_wallet, rel_amt)
             avail += pnl
+            # Floor available balance at 0 so a gap loss on short cover never leaves negative wallet cash.
+            if avail < Decimal("0.00"):
+                deficit = abs(avail)
+                avail = Decimal("0.00")
             pos_blocked = max(Decimal("0.00"), pos_blocked - rel_amt)
             pos_realized_pnl += pnl
             pos_qty += cover_qty
@@ -198,6 +203,7 @@ def settle_fill(
         "avg_price": avg_price,
         "pos_blocked": pos_blocked,
         "pos_realized_pnl": pos_realized_pnl,
+        "deficit": deficit,
     }, None
 
 
@@ -469,13 +475,15 @@ class Oms:
         return after is not None and _enum(after.get("status")) == OrderStatus.CANCELLED.value
 
     async def _release_buy_reserve(self, w: dict, d: dict, t) -> None:
-        side = OrderSide(_enum(d["side"]))
-        if side != OrderSide.BUY or not d.get("limitPrice"):
+        # Only release funds that were actually reserved (prevents phantom cash on short OCO exits).
+        if not d.get("fromReserve"):
+            return
+        res_amt = Decimal(d.get("reservedAmount") or "0.00")
+        if res_amt <= 0:
             return
         avail, reserved = Decimal(w["available"]), Decimal(w["reserved"])
-        qty = Decimal(d["quantity"])
-        avail, reserved = release_buy(avail, reserved, qty, Decimal(d["limitPrice"]))
-        w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
+        rel = min(res_amt, reserved) if reserved > 0 else Decimal("0.00")
+        w["available"], w["reserved"], w["updatedAt"] = money(avail + rel), money(reserved - rel), t
         await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
 
     async def _cancel_oco_siblings(self, d: dict, t) -> None:
@@ -565,12 +573,12 @@ class Oms:
             if not limit_touchable(side, ltp, lim):
                 return False
             fill_px = min(ltp, lim) if side == OrderSide.BUY else max(ltp, lim)
-            return await self._complete_fill(d, fill_px, from_reserve=(side == OrderSide.BUY))
+            return await self._complete_fill(d, fill_px, from_reserve=bool(d.get("fromReserve", False)))
         if ot == OrderType.STOP:
             trig = Decimal(d.get("triggerPrice") or "0")
             if not stop_touchable(side, ltp, trig):
                 return False
-            return await self._complete_fill(d, ltp, from_reserve=False)
+            return await self._complete_fill(d, ltp, from_reserve=bool(d.get("fromReserve", False)))
         if ot == OrderType.TRAIL:
             jump = Decimal(d.get("trailJump") or "0")
             peak = Decimal(d.get("trailPeak") or d.get("triggerPrice") or str(ltp))
@@ -712,6 +720,8 @@ class Oms:
             doc = self._base_order(oid, owner, f"oco-tgt-{parent['orderId']}", lim_req, t,
                                   OrderStatus.ACCEPTED, None, None, None, limit=target)
             doc["ocoGroupId"], doc["parentOrderId"] = group, parent["orderId"]
+            # OCO exit legs do not reserve upfront cash/margin.
+            doc["fromReserve"], doc["reservedAmount"] = False, money(0)
             await self.db.orders.insert_one(doc)
         if stop:
             stop_req = OrderCreateRequest(
@@ -723,6 +733,7 @@ class Oms:
             doc = self._base_order(oid, owner, f"oco-sl-{parent['orderId']}", stop_req, t,
                                   OrderStatus.ACCEPTED, None, None, None, trigger=stop)
             doc["ocoGroupId"], doc["parentOrderId"] = group, parent["orderId"]
+            doc["fromReserve"], doc["reservedAmount"] = False, money(0)
             await self.db.orders.insert_one(doc)
         await self.db.orders.update_one({"orderId": parent["orderId"]}, {"$set": {"ocoGroupId": group}})
 
@@ -760,19 +771,44 @@ class Oms:
         pos_sym = _position_symbol(req.symbol, req.option, req.future)
         pos = await self.db.positions.find_one({"walletId": w["walletId"], "symbol": pos_sym}) or {"qty": "0"}
         pq = Decimal(pos["qty"])
+        is_fno = req.instrumentType in (InstrumentType.OPTION, InstrumentType.FUTURE)
+        from_reserve = False
+        reserved_amt = Decimal("0.00")
         if do_reserve:
             px = Decimal(limit)
-            if qty * px > avail:
-                return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit)
-            avail, reserved = reserve_buy(avail, reserved, qty, px)
-            w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
-            await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
+            # For closing BUY orders on an existing short F&O position, only reserve cash for net opening qty.
+            open_qty = max(Decimal("0"), qty - abs(pq)) if (is_fno and pq < 0) else qty
+            if open_qty > 0:
+                needed = open_qty * px
+                if needed > avail:
+                    return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit)
+                avail, reserved = reserve_margin(avail, reserved, needed)
+                w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
+                await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
+                from_reserve = True
+                reserved_amt = needed
         elif req.side == OrderSide.BUY and trigger is not None:
-            if qty * Decimal(trigger) > avail:
+            open_qty = max(Decimal("0"), qty - abs(pq)) if (is_fno and pq < 0) else qty
+            if open_qty > 0 and open_qty * Decimal(trigger) > avail:
                 return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_CASH", limit=limit, trigger=trigger)
         elif req.side == OrderSide.SELL and req.instrumentType == InstrumentType.EQUITY and qty > pq:
             return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_QTY", limit=limit, trigger=trigger)
+        elif req.side == OrderSide.SELL and is_fno:
+            # Reserve margin for resting short F&O SELL orders (only on net opening short qty).
+            short_qty = max(Decimal("0"), qty - pq) if pq > 0 else qty
+            ref_px = Decimal(limit) if limit is not None else (Decimal(trigger) if trigger is not None else Decimal("0"))
+            if short_qty > 0 and ref_px > 0:
+                req_margin = calculate_short_margin(ref_px, short_qty, req.symbol, req.option, req.future)
+                if req_margin > avail:
+                    return await self._reject(oid, owner, key, req, t, w, "INSUFFICIENT_MARGIN", limit=limit, trigger=trigger)
+                avail, reserved = reserve_margin(avail, reserved, req_margin)
+                w["available"], w["reserved"], w["updatedAt"] = money(avail), money(reserved), t
+                await self.db.wallets.update_one({"walletId": w["walletId"]}, {"$set": w})
+                from_reserve = True
+                reserved_amt = req_margin
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.ACCEPTED, None, None, None, limit=limit, trigger=trigger)
+        doc["fromReserve"] = from_reserve
+        doc["reservedAmount"] = money(reserved_amt)
         await self.db.orders.insert_one(doc)
         return _order(doc, w), 201
 
@@ -790,9 +826,11 @@ class Oms:
         avg_px = Decimal(pos.get("avgPrice", 0))
         pos_blocked = Decimal(pos.get("blockedMargin", 0))
         pos_pnl = Decimal(pos.get("realizedPnl", 0))
-        if from_reserve and side == OrderSide.BUY:
-            res_px = Decimal(d["limitPrice"])
-            avail, reserved = release_buy(avail, reserved, qty, res_px)
+        if from_reserve:
+            res_amt = Decimal(d.get("reservedAmount") or "0.00")
+            rel = min(res_amt, reserved) if (res_amt > 0 and reserved > 0) else Decimal("0.00")
+            avail += rel
+            reserved -= rel
         res, err = settle_fill(
             avail=avail, blocked_wallet=blocked_wallet, pos_qty=pq, avg_price=avg_px,
             pos_blocked=pos_blocked, pos_realized_pnl=pos_pnl,
@@ -891,9 +929,9 @@ class Oms:
         await self.clients.publish_fill(event)
         return _order(doc, w), 201
 
-    async def _reject(self, oid, owner, key, req, t, w, reason, limit=None, trigger=None):
+    async def _reject(self, oid, owner, key, req, t, w, reason, limit=None, trigger=None, trail=None):
         doc = self._base_order(oid, owner, key, req, t, OrderStatus.REJECTED, reason, None, None,
-                              limit=limit, trigger=trigger)
+                              limit=limit, trigger=trigger, trail=trail)
         await self.db.orders.insert_one(doc)
         return _order(doc, w), 201
 

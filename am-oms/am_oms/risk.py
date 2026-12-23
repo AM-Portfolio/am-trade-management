@@ -107,6 +107,7 @@ async def run_risk_liquidation_pass(
 
         # Liquidate worst-loss-first (most negative unrealized P&L first).
         shorts.sort(key=lambda item: item[0])
+        remaining_unrealized = unrealized_pnl
         for pnl, pos, qty, avg_px, ltp in shorts:
             if net_equity > maintenance_margin and net_equity > _ZERO:
                 break
@@ -160,7 +161,9 @@ async def run_risk_liquidation_pass(
             blocked = new_blocked
             cash = avail + reserved + blocked
             maintenance_margin = (blocked * maintenance_ratio).quantize(Decimal("0.01"))
-            net_equity = cash
+            # Recompute net equity including unrealized P&L of all remaining open shorts.
+            remaining_unrealized -= pnl
+            net_equity = cash + remaining_unrealized
 
             liquidations.append({
                 "walletId": wid,
@@ -235,21 +238,43 @@ async def settle_expired_options(
             continue
         avail = _dec(wallet.get("available"))
         blocked = _dec(wallet.get("blockedMargin"))
+        avg_px = _dec(pos.get("avgPrice"))
         pos_blocked = min(_dec(pos.get("blockedMargin")), blocked)
 
         cash_delta = _ZERO
+        realized_delta = _ZERO
+        deficit = _ZERO
         if qty > _ZERO:
             # Long OTM: delta 0; Long ITM: credit intrinsic * qty
             cash_delta = iv * qty
+            realized_delta = (iv - avg_px) * qty
             new_avail = avail + cash_delta
             new_blocked = blocked
         else:
-            # Short OTM: release margin; Short ITM: release margin and debit intrinsic * abs(qty)
-            cash_delta = -(iv * abs(qty))
+            # Short option entry premium is realized at expiry: OTM credits avgPrice * abs(qty),
+            # ITM settles (avgPrice - iv) * abs(qty).
+            cash_delta = (avg_px - iv) * abs(qty)
+            realized_delta = cash_delta
             raw_avail = avail + pos_blocked + cash_delta
-            new_avail = max(_ZERO, raw_avail)
+            if raw_avail < _ZERO:
+                deficit = abs(raw_avail)
+                new_avail = _ZERO
+                await db.audit_events.insert_one({
+                    "type": "expiryDeficit",
+                    "walletId": wid,
+                    "symbol": sym,
+                    "deficit": money(deficit),
+                    "intrinsic": money(iv),
+                    "createdAt": ts,
+                })
+            else:
+                new_avail = raw_avail
             new_blocked = max(_ZERO, blocked - pos_blocked)
 
+        await db.positions.update_one(
+            {"walletId": wid, "symbol": sym},
+            {"$set": {"realizedPnl": money(_dec(pos.get("realizedPnl")) + realized_delta), "updatedAt": ts}},
+        )
         await db.wallets.update_one(
             {"walletId": wid},
             {"$set": {"available": money(new_avail), "blockedMargin": money(new_blocked), "updatedAt": ts}},
@@ -260,7 +285,9 @@ async def settle_expired_options(
             "qty": money(qty),
             "intrinsic": money(iv),
             "cashDelta": money(cash_delta),
+            "realizedPnl": money(realized_delta),
             "releasedMargin": money(pos_blocked if qty < _ZERO else _ZERO),
+            "deficit": money(deficit),
             "settledExpiryAt": ts,
         })
 

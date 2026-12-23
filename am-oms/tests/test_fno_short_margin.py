@@ -174,3 +174,85 @@ async def test_buy_resting_stop_and_trail_check_cash():
     )
     assert trail_order.status.value == "REJECTED"
     assert trail_order.rejectReason == "INSUFFICIENT_CASH"
+
+
+@pytest.mark.asyncio
+async def test_short_super_oco_exit_uses_instrument_key_and_no_phantom_cash():
+    from am_oms.matcher import match_once
+
+    db, fake = DB(), Fake(ltp=Decimal("200.00"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER, seedAmount="10000.00"))
+
+    # Short SUPER option @ 200, qty 50 => margin 200*50*12% = 1200, avail 8800, reserved 0
+    o, _ = await oms.create_order(
+        "u1", "tok", "super-short",
+        _req(w, side=OrderSide.SELL, orderType=OrderType.SUPER, quantity="50", targetPrice="150.00", stopLoss="250.00"),
+    )
+    assert o.status.value == "FILLED"
+    w1 = await oms.get_wallet("u1", w.walletId)
+    assert w1.available == "8800.00"
+    assert w1.reserved == "0.00"
+    assert w1.blockedMargin == "1200.00"
+
+    # Drop LTP to 140 => match_once must look up by instrumentKey and fill the BUY LIMIT target exit
+    fake.ltp_v = Decimal("140.00")
+    filled = await match_once(oms)
+    assert filled == 1
+    w2 = await oms.get_wallet("u1", w.walletId)
+    # Profit = (200 - 140) * 50 = +3000; released margin = 1200; reserved must stay 0 (never negative)
+    assert w2.reserved == "0.00"
+    assert w2.blockedMargin == "0.00"
+    assert w2.available == "13000.00"
+
+
+@pytest.mark.asyncio
+async def test_resting_short_reserves_margin_and_closing_buy_not_blocked():
+    db, fake = DB(), Fake(ltp=Decimal("100.00"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER, seedAmount="2000.00"))
+
+    # Resting SELL LIMIT F&O @ 200 qty 50 => margin 200*50*12% = 1200 <= 2000 (accepted & reserved)
+    sell_lim, _ = await oms.create_order(
+        "u1", "tok", "rest-short-lim",
+        _req(w, side=OrderSide.SELL, orderType=OrderType.LIMIT, limitPrice="200.00", quantity="50"),
+    )
+    assert sell_lim.status.value == "ACCEPTED"
+    w1 = await oms.get_wallet("u1", w.walletId)
+    assert w1.reserved == "1200.00"
+    assert w1.available == "800.00"
+
+    # Cancel releases the reserved margin cleanly back to 2000
+    await oms.cancel_order("u1", sell_lim.orderId)
+    w2 = await oms.get_wallet("u1", w.walletId)
+    assert w2.reserved == "0.00"
+    assert w2.available == "2000.00"
+
+    # Open a real short @ 100 qty 50 (margin 600, avail 1400)
+    await oms.create_order("u1", "tok", "open-short", _req(w, side=OrderSide.SELL, quantity="50"))
+    # Closing BUY LIMIT @ 90 qty 50 needs 4500 notional > 1400 avail, but must NOT be blocked
+    close_lim, _ = await oms.create_order(
+        "u1", "tok", "close-short-lim",
+        _req(w, side=OrderSide.BUY, orderType=OrderType.LIMIT, limitPrice="90.00", quantity="50"),
+    )
+    assert close_lim.status.value == "ACCEPTED"
+    w3 = await oms.get_wallet("u1", w.walletId)
+    assert w3.reserved == "0.00"
+    assert w3.available == "1400.00"
+
+
+@pytest.mark.asyncio
+async def test_losing_short_cover_floors_wallet_available_at_zero():
+    db, fake = DB(), Fake(ltp=Decimal("100.00"))
+    oms = Oms(db, fake)
+    w, _ = await oms.create_wallet("u1", "tok", WalletCreateRequest(kind=WalletKind.PAPER, seedAmount="2000.00"))
+
+    # Short 50 @ 100 => margin 600, avail 1400
+    await oms.create_order("u1", "tok", "gap-short", _req(w, side=OrderSide.SELL, quantity="50"))
+    # Gap up to 200 => loss = -5000 > (1400 + 600) => available must floor at 0.00
+    fake.ltp_v = Decimal("200.00")
+    cover, _ = await oms.create_order("u1", "tok", "gap-cover", _req(w, side=OrderSide.BUY, quantity="50"))
+    assert cover.status.value == "FILLED"
+    w1 = await oms.get_wallet("u1", w.walletId)
+    assert w1.available == "0.00"
+    assert w1.blockedMargin == "0.00"

@@ -191,10 +191,12 @@ async def test_expiry_settlement_itm_otm_and_idempotency():
         spot_by_underlying={"NIFTY": Decimal("25100.00")},
     )
     assert len(first["settled"]) == 2
-    # Long ITM credited +1000, Short OTM margin 5000 released => 10000 + 1000 + 5000 = 16000
+    # Long ITM credited +1000, Short OTM margin 5000 released + entry premium 400 credited => 10000 + 1000 + 5000 + 400 = 16400
     w1 = await db.wallets.find_one({"walletId": "w1"})
-    assert w1["available"] == "16000.00"
+    assert w1["available"] == "16400.00"
     assert w1["blockedMargin"] == "0.00"
+    short_pos = await db.positions.find_one({"walletId": "w1", "symbol": "SHORT_OTM_PE"})
+    assert short_pos["realizedPnl"] == "400.00"
 
     # Second run must be a no-op due to settledExpiryAt idempotency marker
     second = await settle_expired_options(
@@ -203,3 +205,41 @@ async def test_expiry_settlement_itm_otm_and_idempotency():
         spot_by_underlying={"NIFTY": Decimal("25100.00")},
     )
     assert second["settled"] == []
+
+
+@pytest.mark.asyncio
+async def test_short_itm_expiry_realizes_pnl_and_audits_deficit():
+    db = _DB()
+    _seed_wallet(db, "w1", "100.00", "500.00")
+    # Short 10 CE @ avg 40, strike 25000, spot 25200 => iv=200, cashDelta=(40-200)*10 = -1600
+    # raw_avail = 100 + 500 - 1600 = -1000 => floored to 0, deficit 1000 audited
+    _seed_pos(db, "w1", "SHORT_ITM_CE", "-10.00", "40.00", "500.00", strike="25000", opt_type="CE")
+    res = await settle_expired_options(
+        db,
+        expiry_date="2026-12-26",
+        spot_by_underlying={"NIFTY": Decimal("25200.00")},
+    )
+    assert len(res["settled"]) == 1
+    assert res["settled"][0]["realizedPnl"] == "-1600.00"
+    assert res["settled"][0]["deficit"] == "1000.00"
+    w1 = await db.wallets.find_one({"walletId": "w1"})
+    assert w1["available"] == "0.00"
+    assert any(e["type"] == "expiryDeficit" for e in db.audit_events.docs)
+
+
+@pytest.mark.asyncio
+async def test_liquidation_continues_when_remaining_short_still_under_margined():
+    db = _DB()
+    # cash = 5000 (avail 1000 + blocked 4000).
+    # POS_A loss = -3000, POS_B loss = -2500 => total unrealized = -5500, net_equity = -500 (breach).
+    # After liquidating POS_A, cash = 2000, remaining unrealized = -2500, net_equity = -500 (STILL breach!).
+    _seed_wallet(db, "w1", "1000.00", "4000.00")
+    _seed_pos(db, "w1", "POS_A", "-10.00", "100.00", "2000.00")
+    _seed_pos(db, "w1", "POS_B", "-10.00", "100.00", "2000.00")
+    res = await run_risk_liquidation_pass(
+        db,
+        ltp_map={"POS_A": Decimal("400.00"), "POS_B": Decimal("350.00")},
+        is_market_open=True,
+    )
+    syms = [x["symbol"] for x in res["liquidations"]]
+    assert syms == ["POS_A", "POS_B"]
