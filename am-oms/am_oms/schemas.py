@@ -79,6 +79,7 @@ class WalletCreateRequest(BaseModel):
 class WalletSnapshot(BaseModel):
     available: str
     reserved: str
+    blockedMargin: str = "0.00"
 
 
 class WalletResponse(BaseModel):
@@ -87,6 +88,7 @@ class WalletResponse(BaseModel):
     currency: str
     available: str
     reserved: str
+    blockedMargin: str = "0.00"
     portfolioId: str
     portfolioUuid: str
     ownerId: str
@@ -163,6 +165,9 @@ class PositionResponse(BaseModel):
     walletId: str
     symbol: str
     qty: str
+    avgPrice: str | None = None
+    blockedMargin: str = "0.00"
+    realizedPnl: str = "0.00"
     instrumentType: InstrumentType | None = None
     option: OptionLeg | None = None
     future: FutureLeg | None = None

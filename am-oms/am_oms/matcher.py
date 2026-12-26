@@ -37,13 +37,15 @@ async def match_once(oms: Any) -> int:
     if not rows:
         return 0
 
-    symbols = list({d.get("symbol", "").upper() for d in rows if d.get("symbol")})
+    # Use canonical instrumentKey for F&O orders so matcher finds their quotes.
+    from am_oms.services import _quote_symbol
+    symbols = list({_quote_symbol(d) for d in rows if _quote_symbol(d)})
     t0 = time.perf_counter()
     prices = await oms.clients.ltp_many(symbols, last_price_only=True, refresh=False, matcher=True)
     filled = 0
     for d in rows:
         try:
-            sym = (d.get("symbol") or "").upper()
+            sym = _quote_symbol(d)
             ltp = prices.get(sym)
             if ltp is None:
                 continue
