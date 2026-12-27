@@ -7,10 +7,14 @@ import com.fasterxml.jackson.databind.jsontype.PolymorphicTypeValidator;
 import io.lettuce.core.resource.DefaultClientResources;
 import io.lettuce.core.tracing.MicrometerTracing;
 import io.micrometer.observation.ObservationRegistry;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.cache.annotation.CachingConfigurer;
 import org.springframework.cache.annotation.EnableCaching;
+import org.springframework.cache.interceptor.CacheErrorHandler;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
@@ -40,10 +44,11 @@ import java.util.Map;
  * auto-configured connection factory. Since we declare a custom bean here,
  * we must wire tracing manually.
  */
+@Slf4j
 @Configuration
 @EnableCaching
 @ConditionalOnProperty(name = "am.trade.cache.enabled", havingValue = "true", matchIfMissing = true)
-public class CacheConfig {
+public class CacheConfig implements CachingConfigurer {
 
         @Value("${cache.trade-details.expiry-minutes:10}")
         private long tradeDetailsExpiryMinutes;
@@ -158,6 +163,49 @@ public class CacheConfig {
                                 .cacheDefaults(defaultConfig)
                                 .withInitialCacheConfigurations(cacheConfigurations)
                                 .build();
+        }
+
+        /**
+         * Degrade gracefully when Redis is unavailable so declarative {@code @Cacheable},
+         * {@code @CachePut}, and {@code @CacheEvict} operations fall back to the primary
+         * data store instead of failing requests with HTTP 500.
+         */
+        @Override
+        public CacheErrorHandler errorHandler() {
+                return new CacheErrorHandler() {
+                        @Override
+                        public void handleCacheGetError(RuntimeException exception, Cache cache, Object key) {
+                                log.warn("Cache GET failed (cache={}, key={}, type={}): {}",
+                                                cacheName(cache), key, exception.getClass().getSimpleName(),
+                                                exception.getMessage());
+                        }
+
+                        @Override
+                        public void handleCachePutError(RuntimeException exception, Cache cache, Object key,
+                                        Object value) {
+                                log.warn("Cache PUT failed (cache={}, key={}, type={}): {}",
+                                                cacheName(cache), key, exception.getClass().getSimpleName(),
+                                                exception.getMessage());
+                        }
+
+                        @Override
+                        public void handleCacheEvictError(RuntimeException exception, Cache cache, Object key) {
+                                log.warn("Cache EVICT failed (cache={}, key={}, type={}): {}",
+                                                cacheName(cache), key, exception.getClass().getSimpleName(),
+                                                exception.getMessage());
+                        }
+
+                        @Override
+                        public void handleCacheClearError(RuntimeException exception, Cache cache) {
+                                log.warn("Cache CLEAR failed (cache={}, type={}): {}",
+                                                cacheName(cache), exception.getClass().getSimpleName(),
+                                                exception.getMessage());
+                        }
+
+                        private String cacheName(Cache cache) {
+                                return cache != null ? cache.getName() : "<unknown>";
+                        }
+                };
         }
 
         static String normalizeKeyPrefix(String rawPrefix) {
